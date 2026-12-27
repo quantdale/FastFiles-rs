@@ -1,0 +1,13 @@
+[package]
+name = "ff-ntfs-parser"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "ff_ntfs_parser"
+path = "src/lib.rs"
+
+[lints]
+workspace = true
