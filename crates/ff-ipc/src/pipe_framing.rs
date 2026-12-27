@@ -3,8 +3,10 @@
 
 #[cfg(feature = "ipc-testing")]
 use std::cell::Cell;
+use std::cell::RefCell;
 use std::os::windows::io::{AsHandle, AsRawHandle};
 use std::ptr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use ff_protocol::frame::{
@@ -176,11 +178,56 @@ struct QuarantinedOp {
 unsafe impl Send for QuarantinedOp {}
 
 static QUARANTINE: Mutex<Vec<QuarantinedOp>> = Mutex::new(Vec::new());
+static QUARANTINED_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static CACHED_PENDING_IO: RefCell<Option<Box<PendingIo>>> = const { RefCell::new(None) };
+}
 
 #[cfg(feature = "ipc-testing")]
 thread_local! {
     static WRITE_FAILURE_AFTER_BYTES_FOR_TESTING: Cell<Option<u32>> = const { Cell::new(None) };
     static FORCE_QUARANTINE_NEXT_CANCEL_FOR_TESTING: Cell<bool> = const { Cell::new(false) };
+}
+
+fn take_pending_io() -> Result<Box<PendingIo>, u32> {
+    if let Some(mut op) = CACHED_PENDING_IO.with(|cell| cell.borrow_mut().take()) {
+        // SAFETY: `OVERLAPPED` is a plain C struct where all-zeroes is valid initial state.
+        // Win32 `ReadFile`/`WriteFile` unconditionally resets `hEvent` to nonsignaled
+        // when beginning an overlapped I/O operation, so no extra `ResetEvent` syscall is needed.
+        op.overlapped = unsafe { std::mem::zeroed() };
+        op.overlapped.hEvent = op.event.as_raw();
+        op.buffer.clear();
+        return Ok(op);
+    }
+
+    let event = EventGuard::new_manual_reset(false)?;
+    // SAFETY: `OVERLAPPED` is a plain C struct where all-zeroes is valid initial state.
+    let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+    overlapped.hEvent = event.as_raw();
+    Ok(Box::new(PendingIo {
+        overlapped,
+        event,
+        buffer: Vec::new(),
+    }))
+}
+
+fn return_pending_io(mut op: Box<PendingIo>) {
+    op.buffer.clear();
+    if op.buffer.capacity() > K_MAX_FRAME_SIZE as usize {
+        op.buffer = Vec::new();
+    }
+    let _ = CACHED_PENDING_IO.try_with(|cell| {
+        *cell.borrow_mut() = Some(op);
+    });
+}
+
+#[inline]
+fn reset_overlapped_header(op: &mut PendingIo) {
+    // SAFETY: `OVERLAPPED` is a plain C struct where all-zeroes is valid initial state.
+    // Win32 `ReadFile`/`WriteFile` resets `hEvent` automatically at IRP submission.
+    op.overlapped = unsafe { std::mem::zeroed() };
+    op.overlapped.hEvent = op.event.as_raw();
 }
 
 fn reap_quarantined_locked(ops: &mut Vec<QuarantinedOp>) -> usize {
@@ -202,11 +249,15 @@ fn reap_quarantined_locked(ops: &mut Vec<QuarantinedOp>) -> usize {
             idx += 1;
         }
     }
+    QUARANTINED_COUNT.store(ops.len(), Ordering::Release);
     reaped
 }
 
 /// Reclaims any quarantined overlapped operations whose kernel I/O has finished.
 pub fn reap_quarantined_operations() -> usize {
+    if QUARANTINED_COUNT.load(Ordering::Acquire) == 0 {
+        return 0;
+    }
     let mut guard = QUARANTINE.lock();
     reap_quarantined_locked(&mut guard)
 }
@@ -221,6 +272,7 @@ fn quarantine_operation(raw_op: *mut PendingIo, event_handle: HANDLE) -> bool {
         raw_op,
         event_handle,
     });
+    QUARANTINED_COUNT.store(guard.len(), Ordering::Release);
     true
 }
 
@@ -368,52 +420,42 @@ fn read_exact_sync(pipe: HANDLE, dst: &mut [u8]) -> FrameReadStatus {
     FrameReadStatus::Ok
 }
 
-fn read_exact_overlapped(
+/// Reads exactly `target_len` bytes into `op.buffer[0..target_len]` using overlapped I/O.
+///
+/// Precondition: `op.buffer` must be empty and have `capacity() >= target_len`.
+/// Returns `(status, Some(op))` whenever `op` was safely reclaimed (not quarantined);
+/// returns `(status, None)` if `op` had to be quarantined/leaked on uncollected cancel.
+fn read_exact_overlapped_into_pending(
     pipe: HANDLE,
-    dst: &mut [u8],
+    mut op: Box<PendingIo>,
+    target_len: usize,
     shutdown_event: Option<&EventGuard>,
     deadline: Option<Instant>,
-) -> FrameReadStatus {
+) -> (FrameReadStatus, Option<Box<PendingIo>>) {
+    debug_assert!(op.buffer.is_empty());
+    debug_assert!(op.buffer.capacity() >= target_len);
+
     reap_quarantined_operations();
-    let initial_size = dst.len();
     let mut offset = 0usize;
 
-    while offset < initial_size {
-        let remaining = initial_size - offset;
+    while offset < target_len {
+        if offset > 0 {
+            reset_overlapped_header(&mut op);
+        }
+
+        let remaining = target_len - offset;
         let chunk_len = remaining.min(u32::MAX as usize) as u32;
 
-        let event = match EventGuard::new_manual_reset(false) {
-            Ok(ev) => ev,
-            Err(err) => {
-                set_win32_last_error(err);
-                return FrameReadStatus::ResourceFailure;
-            }
-        };
-
-        let mut buffer = Vec::new();
-        if buffer.try_reserve_exact(chunk_len as usize).is_err() {
-            set_win32_last_error(ERROR_NOT_ENOUGH_MEMORY);
-            return FrameReadStatus::ResourceFailure;
-        }
-        buffer.resize(chunk_len as usize, 0);
-
-        // SAFETY: `OVERLAPPED` is a plain C struct where all-zeroes is valid initial state.
-        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
-        overlapped.hEvent = event.as_raw();
-
-        let mut op = Box::new(PendingIo {
-            overlapped,
-            event,
-            buffer,
-        });
         let event_handle = op.event.as_raw();
         let ov_ptr: *mut OVERLAPPED = &raw mut op.overlapped;
-        let buf_ptr: *mut u8 = op.buffer.as_mut_ptr();
+        // SAFETY: `offset + chunk_len <= target_len <= op.buffer.capacity()`, so the
+        // target byte range is within the allocated heap buffer of `op.buffer`.
+        let buf_ptr: *mut u8 = unsafe { op.buffer.as_mut_ptr().add(offset) };
         let raw_op: *mut PendingIo = Box::into_raw(op);
 
         let mut bytes_read: u32 = 0;
         // SAFETY: `pipe` is a valid overlapped handle; `buf_ptr` points to `chunk_len`
-        // valid heap bytes; `ov_ptr` points to heap `OVERLAPPED` inside `raw_op`.
+        // valid writable heap bytes; `ov_ptr` points to heap `OVERLAPPED` inside `raw_op`.
         let completed = unsafe { ReadFile(pipe, buf_ptr, chunk_len, &raw mut bytes_read, ov_ptr) };
 
         if completed == 0 {
@@ -421,10 +463,8 @@ fn read_exact_overlapped(
             let err = unsafe { GetLastError() };
             if err != ERROR_IO_PENDING {
                 // SAFETY: `ReadFile` failed synchronously without queueing an IRP.
-                unsafe {
-                    drop(Box::from_raw(raw_op));
-                }
-                return map_win32_read_error(err);
+                let reclaimed = unsafe { Box::from_raw(raw_op) };
+                return (map_win32_read_error(err), Some(reclaimed));
             }
 
             let wait_result =
@@ -432,30 +472,40 @@ fn read_exact_overlapped(
 
             if wait_result == WAIT_OBJECT_0 {
                 // SAFETY: The kernel signaled `event_handle`, so `raw_op` is exclusively ours.
-                let op = unsafe { Box::from_raw(raw_op) };
-                // SAFETY: `pipe` and `&raw const op.overlapped` are valid; `bwait = 0`.
+                let mut reclaimed = unsafe { Box::from_raw(raw_op) };
+                // SAFETY: `pipe` and `&raw const reclaimed.overlapped` are valid; `bwait = 0`.
                 let gor_ok = unsafe {
-                    GetOverlappedResult(pipe, &raw const op.overlapped, &raw mut bytes_read, 0)
+                    GetOverlappedResult(
+                        pipe,
+                        &raw const reclaimed.overlapped,
+                        &raw mut bytes_read,
+                        0,
+                    )
                 };
                 if gor_ok == 0 {
                     // SAFETY: `GetLastError` reads the calling thread's last-error slot.
                     let gor_err = unsafe { GetLastError() };
-                    return map_win32_read_error(gor_err);
+                    return (map_win32_read_error(gor_err), Some(reclaimed));
                 }
                 if bytes_read == 0 {
                     set_win32_last_error(ERROR_BROKEN_PIPE);
-                    return FrameReadStatus::Disconnected;
+                    return (FrameReadStatus::Disconnected, Some(reclaimed));
                 }
                 let count = (bytes_read as usize).min(remaining);
-                dst[offset..offset + count].copy_from_slice(&op.buffer[..count]);
                 offset += count;
+                // SAFETY: The kernel just initialized `count` bytes at `offset - count..offset`,
+                // and `offset <= target_len <= reclaimed.buffer.capacity()`.
+                unsafe {
+                    reclaimed.buffer.set_len(offset);
+                }
+                op = reclaimed;
                 continue;
             }
 
             if wait_result == WAIT_OBJECT_0 + 1 {
                 let _ = collect_cancelled_operation(pipe, raw_op, ov_ptr, event_handle);
                 set_win32_last_error(ERROR_OPERATION_ABORTED);
-                return FrameReadStatus::Cancelled;
+                return (FrameReadStatus::Cancelled, None);
             }
 
             if wait_result == WAIT_TIMEOUT {
@@ -468,30 +518,35 @@ fn read_exact_overlapped(
                     (offset != 0) || (cancel_outcome != CancelOutcome::CleanCancel);
                 if stream_compromised {
                     set_win32_last_error(ERROR_OPERATION_ABORTED);
-                    return FrameReadStatus::Disconnected;
+                    return (FrameReadStatus::Disconnected, None);
                 }
                 set_win32_last_error(ERROR_TIMEOUT);
-                return FrameReadStatus::Timeout;
+                return (FrameReadStatus::Timeout, None);
             }
 
             let _ = collect_cancelled_operation(pipe, raw_op, ov_ptr, event_handle);
             set_win32_last_error(ERROR_IO_DEVICE);
-            return FrameReadStatus::IoError(ERROR_IO_DEVICE);
+            return (FrameReadStatus::IoError(ERROR_IO_DEVICE), None);
         }
 
         // Synchronous completion on overlapped handle: no pending IRP in kernel.
         // SAFETY: `ReadFile` returned non-zero, so no IRP remains pending for `raw_op`.
-        let op = unsafe { Box::from_raw(raw_op) };
+        let mut reclaimed = unsafe { Box::from_raw(raw_op) };
         if bytes_read == 0 {
             set_win32_last_error(ERROR_BROKEN_PIPE);
-            return FrameReadStatus::Disconnected;
+            return (FrameReadStatus::Disconnected, Some(reclaimed));
         }
         let count = (bytes_read as usize).min(remaining);
-        dst[offset..offset + count].copy_from_slice(&op.buffer[..count]);
         offset += count;
+        // SAFETY: `ReadFile` initialized `count` bytes at `offset - count..offset`,
+        // and `offset <= target_len <= reclaimed.buffer.capacity()`.
+        unsafe {
+            reclaimed.buffer.set_len(offset);
+        }
+        op = reclaimed;
     }
 
-    FrameReadStatus::Ok
+    (FrameReadStatus::Ok, Some(op))
 }
 
 fn write_exact_sync(pipe: HANDLE, src: &[u8]) -> bool {
@@ -518,13 +573,16 @@ fn write_exact_sync(pipe: HANDLE, src: &[u8]) -> bool {
     true
 }
 
-fn write_exact_overlapped(
+/// Writes `op.buffer[..]` completely using overlapped I/O, returning `op` to the
+/// thread-local pool on every non-quarantined exit.
+fn write_pending_buffer_overlapped(
     pipe: HANDLE,
-    src: &[u8],
+    mut op: Box<PendingIo>,
     shutdown_event: Option<&EventGuard>,
     deadline: Option<Instant>,
 ) -> Result<(), u32> {
     reap_quarantined_operations();
+    let total_len = op.buffer.len();
     let mut offset = 0usize;
 
     #[cfg(feature = "ipc-testing")]
@@ -532,8 +590,12 @@ fn write_exact_overlapped(
     #[cfg(feature = "ipc-testing")]
     let mut bytes_submitted: u32 = 0;
 
-    while offset < src.len() {
-        let remaining = src.len() - offset;
+    while offset < total_len {
+        if offset > 0 {
+            reset_overlapped_header(&mut op);
+        }
+
+        let remaining = total_len - offset;
         #[cfg(feature = "ipc-testing")]
         let mut op_size = remaining.min(u32::MAX as usize) as u32;
         #[cfg(not(feature = "ipc-testing"))]
@@ -542,37 +604,22 @@ fn write_exact_overlapped(
         #[cfg(feature = "ipc-testing")]
         if let Some(limit) = failure_after_bytes {
             if bytes_submitted >= limit {
+                return_pending_io(op);
                 set_win32_last_error(ERROR_WRITE_FAULT);
                 return Err(ERROR_WRITE_FAULT);
             }
             op_size = op_size.min(limit - bytes_submitted);
         }
 
-        let event = EventGuard::new_manual_reset(false)?;
-        let mut buffer = Vec::new();
-        if buffer.try_reserve_exact(op_size as usize).is_err() {
-            set_win32_last_error(ERROR_NOT_ENOUGH_MEMORY);
-            return Err(ERROR_NOT_ENOUGH_MEMORY);
-        }
-        buffer.extend_from_slice(&src[offset..offset + op_size as usize]);
-
-        // SAFETY: All-zeroes is valid initial state for Win32 `OVERLAPPED`.
-        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
-        overlapped.hEvent = event.as_raw();
-
-        let mut op = Box::new(PendingIo {
-            overlapped,
-            event,
-            buffer,
-        });
         let event_handle = op.event.as_raw();
         let ov_ptr: *mut OVERLAPPED = &raw mut op.overlapped;
-        let buf_ptr: *const u8 = op.buffer.as_ptr();
+        // SAFETY: `offset + op_size <= total_len == op.buffer.len()`.
+        let buf_ptr: *const u8 = unsafe { op.buffer.as_ptr().add(offset) };
         let raw_op: *mut PendingIo = Box::into_raw(op);
 
         let mut bytes_written: u32 = 0;
         // SAFETY: `pipe` is a valid overlapped handle; `buf_ptr` points to `op_size`
-        // valid heap bytes; `ov_ptr` points to heap `OVERLAPPED` inside `raw_op`.
+        // valid initialized heap bytes; `ov_ptr` points to heap `OVERLAPPED` inside `raw_op`.
         let completed =
             unsafe { WriteFile(pipe, buf_ptr, op_size, &raw mut bytes_written, ov_ptr) };
 
@@ -581,9 +628,8 @@ fn write_exact_overlapped(
             let err = unsafe { GetLastError() };
             if err != ERROR_IO_PENDING {
                 // SAFETY: `WriteFile` failed synchronously without queueing an IRP.
-                unsafe {
-                    drop(Box::from_raw(raw_op));
-                }
+                let reclaimed = unsafe { Box::from_raw(raw_op) };
+                return_pending_io(reclaimed);
                 return Err(err);
             }
 
@@ -606,16 +652,24 @@ fn write_exact_overlapped(
             }
 
             // SAFETY: The kernel signaled `event_handle`, so `raw_op` is exclusively ours.
-            let op = unsafe { Box::from_raw(raw_op) };
-            // SAFETY: `pipe` and `&raw const op.overlapped` are valid; `bwait = 0`.
+            let reclaimed = unsafe { Box::from_raw(raw_op) };
+            // SAFETY: `pipe` and `&raw const reclaimed.overlapped` are valid; `bwait = 0`.
             let gor_ok = unsafe {
-                GetOverlappedResult(pipe, &raw const op.overlapped, &raw mut bytes_written, 0)
+                GetOverlappedResult(
+                    pipe,
+                    &raw const reclaimed.overlapped,
+                    &raw mut bytes_written,
+                    0,
+                )
             };
             if gor_ok == 0 {
                 // SAFETY: `GetLastError` reads the calling thread's last-error slot.
-                return Err(unsafe { GetLastError() });
+                let gor_err = unsafe { GetLastError() };
+                return_pending_io(reclaimed);
+                return Err(gor_err);
             }
             if bytes_written == 0 {
+                return_pending_io(reclaimed);
                 set_win32_last_error(ERROR_BROKEN_PIPE);
                 return Err(ERROR_BROKEN_PIPE);
             }
@@ -624,13 +678,15 @@ fn write_exact_overlapped(
             {
                 bytes_submitted = bytes_submitted.saturating_add(bytes_written);
             }
+            op = reclaimed;
             continue;
         }
 
         // Synchronous completion on overlapped handle.
         // SAFETY: `WriteFile` returned non-zero, so no IRP remains pending for `raw_op`.
-        let _op = unsafe { Box::from_raw(raw_op) };
+        let reclaimed = unsafe { Box::from_raw(raw_op) };
         if bytes_written == 0 {
+            return_pending_io(reclaimed);
             set_win32_last_error(ERROR_BROKEN_PIPE);
             return Err(ERROR_BROKEN_PIPE);
         }
@@ -639,9 +695,28 @@ fn write_exact_overlapped(
         {
             bytes_submitted = bytes_submitted.saturating_add(bytes_written);
         }
+        op = reclaimed;
     }
 
+    return_pending_io(op);
     Ok(())
+}
+
+#[cfg(test)]
+fn write_exact_overlapped(
+    pipe: HANDLE,
+    src: &[u8],
+    shutdown_event: Option<&EventGuard>,
+    deadline: Option<Instant>,
+) -> Result<(), u32> {
+    let mut op = take_pending_io()?;
+    if op.buffer.try_reserve(src.len()).is_err() {
+        return_pending_io(op);
+        set_win32_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return Err(ERROR_NOT_ENOUGH_MEMORY);
+    }
+    op.buffer.extend_from_slice(src);
+    write_pending_buffer_overlapped(pipe, op, shutdown_event, deadline)
 }
 
 fn make_frame_header(message_type: u16, payload_len: usize) -> Option<FrameHeader> {
@@ -771,9 +846,32 @@ where
     F: Fn(&FrameHeader) -> FrameValidation,
 {
     let pipe_raw = pipe.as_handle().as_raw_handle();
-    let mut hdr_buf = [0u8; FRAME_HEADER_SIZE];
-    let hdr_status = read_exact_overlapped(pipe_raw, &mut hdr_buf, shutdown_event, deadline);
+    let mut op = match take_pending_io() {
+        Ok(op) => op,
+        Err(err) => {
+            set_win32_last_error(err);
+            return (FrameReadStatus::ResourceFailure, None);
+        }
+    };
+    if op.buffer.capacity() < FRAME_HEADER_SIZE
+        && op.buffer.try_reserve(FRAME_HEADER_SIZE).is_err()
+    {
+        return_pending_io(op);
+        set_win32_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return (FrameReadStatus::ResourceFailure, None);
+    }
+
+    let (hdr_status, reclaimed_op) = read_exact_overlapped_into_pending(
+        pipe_raw,
+        op,
+        FRAME_HEADER_SIZE,
+        shutdown_event,
+        deadline,
+    );
     if !hdr_status.is_ok() {
+        if let Some(op) = reclaimed_op {
+            return_pending_io(op);
+        }
         match hdr_status {
             FrameReadStatus::Timeout => set_win32_last_error(ERROR_TIMEOUT),
             FrameReadStatus::Cancelled => set_win32_last_error(ERROR_OPERATION_ABORTED),
@@ -791,8 +889,14 @@ where
         return (hdr_status, None);
     }
 
+    op = reclaimed_op.expect("successful read must return PendingIo");
+    let hdr_buf: [u8; FRAME_HEADER_SIZE] = op.buffer[..FRAME_HEADER_SIZE]
+        .try_into()
+        .expect("header read returned exact FRAME_HEADER_SIZE bytes");
+
     let header = FrameHeader::from_le_bytes(hdr_buf);
     if !is_frame_length_valid(header.total_length) {
+        return_pending_io(op);
         set_win32_last_error(ERROR_INVALID_DATA);
         return (
             FrameReadStatus::InvalidFrame(FrameValidation::RejectedOversizedFrame),
@@ -801,30 +905,66 @@ where
     }
     let validation = validator(&header);
     if validation != FrameValidation::Valid {
+        return_pending_io(op);
         set_win32_last_error(ERROR_INVALID_DATA);
         return (FrameReadStatus::InvalidFrame(validation), None);
     }
 
-    let mut payload = match allocate_payload_buffer(&header) {
-        Ok(buf) => buf,
-        Err(status) => return (status, None),
+    let Some(payload_len) = header.payload_len() else {
+        return_pending_io(op);
+        set_win32_last_error(ERROR_INVALID_DATA);
+        return (
+            FrameReadStatus::InvalidFrame(FrameValidation::RejectedOversizedFrame),
+            None,
+        );
     };
 
-    if !payload.is_empty() {
-        let payload_status =
-            read_exact_overlapped(pipe_raw, &mut payload, shutdown_event, deadline);
-        if !payload_status.is_ok() {
-            if payload_status == FrameReadStatus::Timeout {
-                // Post-header timeout compromises byte-stream framing; report Disconnected.
-                set_win32_last_error(ERROR_OPERATION_ABORTED);
-                return (FrameReadStatus::Disconnected, None);
-            }
-            if payload_status == FrameReadStatus::Cancelled {
-                set_win32_last_error(ERROR_OPERATION_ABORTED);
-            }
-            return (payload_status, None);
-        }
+    if payload_len == 0 {
+        return_pending_io(op);
+        set_win32_last_error(ERROR_SUCCESS);
+        return (
+            FrameReadStatus::Ok,
+            Some(ReceivedFrame {
+                header,
+                payload: Vec::new(),
+            }),
+        );
     }
+
+    let mut payload_buf = Vec::new();
+    if payload_buf.try_reserve_exact(payload_len).is_err() {
+        return_pending_io(op);
+        set_win32_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return (FrameReadStatus::ResourceFailure, None);
+    }
+    reset_overlapped_header(&mut op);
+
+    // Swap `payload_buf` into `op.buffer` so the kernel reads directly into the
+    // final payload allocation with zero extra zero-fill and zero memcpy, while
+    // retaining quarantine UAF safety if the read is cancelled and detached.
+    let cached_buf = std::mem::replace(&mut op.buffer, payload_buf);
+    let (payload_status, reclaimed_after_payload) =
+        read_exact_overlapped_into_pending(pipe_raw, op, payload_len, shutdown_event, deadline);
+
+    if !payload_status.is_ok() {
+        if let Some(mut reclaimed) = reclaimed_after_payload {
+            reclaimed.buffer = cached_buf;
+            return_pending_io(reclaimed);
+        }
+        if payload_status == FrameReadStatus::Timeout {
+            // Post-header timeout compromises byte-stream framing; report Disconnected.
+            set_win32_last_error(ERROR_OPERATION_ABORTED);
+            return (FrameReadStatus::Disconnected, None);
+        }
+        if payload_status == FrameReadStatus::Cancelled {
+            set_win32_last_error(ERROR_OPERATION_ABORTED);
+        }
+        return (payload_status, None);
+    }
+
+    let mut reclaimed = reclaimed_after_payload.expect("successful read must return PendingIo");
+    let payload = std::mem::replace(&mut reclaimed.buffer, cached_buf);
+    return_pending_io(reclaimed);
 
     set_win32_last_error(ERROR_SUCCESS);
     (FrameReadStatus::Ok, Some(ReceivedFrame { header, payload }))
@@ -833,19 +973,26 @@ where
 /// Writes a complete frame (header + payload) to a synchronous pipe handle.
 #[must_use]
 pub fn write_frame(pipe: &impl AsHandle, message_type: u16, payload: &[u8]) -> bool {
+    const K_SMALL_SYNC_COALESCE_MAX: usize = 4096;
     let Some(header) = make_frame_header(message_type, payload.len()) else {
         set_win32_last_error(ERROR_INVALID_PARAMETER);
         return false;
     };
     let pipe_raw = pipe.as_handle().as_raw_handle();
     let hdr_bytes = header.to_le_bytes();
+    if payload.len() <= K_SMALL_SYNC_COALESCE_MAX {
+        let total = FRAME_HEADER_SIZE + payload.len();
+        let mut stack_buf = [0u8; FRAME_HEADER_SIZE + K_SMALL_SYNC_COALESCE_MAX];
+        stack_buf[..FRAME_HEADER_SIZE].copy_from_slice(&hdr_bytes);
+        if !payload.is_empty() {
+            stack_buf[FRAME_HEADER_SIZE..total].copy_from_slice(payload);
+        }
+        return write_exact_sync(pipe_raw, &stack_buf[..total]);
+    }
     if !write_exact_sync(pipe_raw, &hdr_bytes) {
         return false;
     }
-    if !payload.is_empty() && !write_exact_sync(pipe_raw, payload) {
-        return false;
-    }
-    true
+    write_exact_sync(pipe_raw, payload)
 }
 
 /// Writes a zero-payload frame to a synchronous pipe handle.
@@ -868,17 +1015,18 @@ pub fn write_frame_overlapped_result(
         return Err(ERROR_INVALID_PARAMETER);
     };
 
-    let mut frame = Vec::new();
+    let mut op = take_pending_io()?;
     let total_len = FRAME_HEADER_SIZE + payload.len();
-    if frame.try_reserve_exact(total_len).is_err() {
+    if op.buffer.capacity() < total_len && op.buffer.try_reserve(total_len).is_err() {
+        return_pending_io(op);
         set_win32_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return Err(ERROR_NOT_ENOUGH_MEMORY);
     }
-    frame.extend_from_slice(&header.to_le_bytes());
-    frame.extend_from_slice(payload);
+    op.buffer.extend_from_slice(&header.to_le_bytes());
+    op.buffer.extend_from_slice(payload);
 
     let pipe_raw = pipe.as_handle().as_raw_handle();
-    write_exact_overlapped(pipe_raw, &frame, shutdown_event, deadline)
+    write_pending_buffer_overlapped(pipe_raw, op, shutdown_event, deadline)
 }
 
 /// Writes a complete frame (header + payload) to an overlapped pipe handle.
@@ -1283,5 +1431,72 @@ mod tests {
         let _ = testing::reap_quarantined_operations();
         assert_eq!(testing::quarantined_operation_count(), 0);
         testing::reset_testing_hooks();
+    }
+
+    #[test]
+    fn pooled_overlapped_and_sync_varying_sizes_round_trip() {
+        let sizes = [0usize, 1, 256, 4096, 4097, 65_536, 256 * 1024];
+
+        // Overlapped multi-size reuse (exercises TLS PendingIo buffer/event reuse).
+        let name = unique_pipe_name("ov_pool");
+        let listener = PipeListener::new();
+        listener
+            .start_with_shutdown(&name, None, 2, |pipe, shutdown| {
+                let deadline = Some(Instant::now() + Duration::from_secs(5));
+                while let Some(frame) = read_frame_overlapped(&pipe, Some(&shutdown), deadline) {
+                    assert!(write_frame_overlapped(
+                        &pipe,
+                        frame.header.message_type,
+                        &frame.payload,
+                        Some(&shutdown),
+                        deadline
+                    ));
+                }
+            })
+            .expect("listener start");
+
+        let client = connect_client(&name, true);
+        let deadline = Some(Instant::now() + Duration::from_secs(5));
+        for (idx, &len) in sizes.iter().enumerate() {
+            let payload: Vec<u8> = (0..len).map(|i| ((i + idx) & 0xFF) as u8).collect();
+            assert!(write_frame_overlapped(
+                &client,
+                (idx as u16) + 1,
+                &payload,
+                None,
+                deadline
+            ));
+            let reply = read_frame_overlapped(&client, None, deadline).expect("reply");
+            assert_eq!(reply.header.message_type, (idx as u16) + 1);
+            assert_eq!(reply.payload, payload);
+        }
+        drop(client);
+        listener.stop();
+
+        // Sync coalesced (<= 4096) and uncoalesced (> 4096) writes.
+        let sync_name = unique_pipe_name("sync_coalesce");
+        let server = create_sync_server_pipe(&sync_name);
+        let sync_name_client = sync_name.clone();
+        let writer = thread::spawn(move || {
+            let client = connect_client(&sync_name_client, false);
+            for (idx, &len) in sizes.iter().enumerate() {
+                let payload: Vec<u8> = (0..len).map(|i| ((i * 3 + idx) & 0xFF) as u8).collect();
+                assert!(write_frame(&client, (idx as u16) + 10, &payload));
+            }
+        });
+        // SAFETY: `server` is a valid synchronous named pipe handle.
+        let connected = unsafe { ConnectNamedPipe(server.as_raw(), ptr::null_mut()) };
+        if connected == 0 {
+            // SAFETY: `GetLastError` reads the calling thread's last-error slot.
+            let err = unsafe { GetLastError() };
+            assert_eq!(err, windows_sys::Win32::Foundation::ERROR_PIPE_CONNECTED);
+        }
+        for (idx, &len) in sizes.iter().enumerate() {
+            let expected: Vec<u8> = (0..len).map(|i| ((i * 3 + idx) & 0xFF) as u8).collect();
+            let frame = read_frame(&server).expect("sync frame");
+            assert_eq!(frame.header.message_type, (idx as u16) + 10);
+            assert_eq!(frame.payload, expected);
+        }
+        writer.join().expect("sync writer");
     }
 }
