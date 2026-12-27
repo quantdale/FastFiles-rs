@@ -164,6 +164,15 @@ impl PooledSnapshotDirectoryBuilder {
         Self::default()
     }
 
+    #[must_use]
+    pub fn with_capacity(entry_capacity: usize, name_chars_capacity: usize) -> Self {
+        Self {
+            name_chars: Vec::with_capacity(name_chars_capacity),
+            entries: Vec::with_capacity(entry_capacity),
+            ..Self::default()
+        }
+    }
+
     pub fn set_status(&mut self, status: DirectoryEnumerationStatus) {
         self.status = status;
     }
@@ -183,6 +192,7 @@ impl PooledSnapshotDirectoryBuilder {
         self.parent_id_high = parent_id_high;
     }
 
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     pub fn add_entry(
         &mut self,
@@ -254,11 +264,13 @@ fn add_wide_bytes(current: usize, len_units: usize) -> Option<usize> {
     current.checked_add(4)?.checked_add(byte_len)
 }
 
-#[inline]
+#[inline(always)]
 fn write_u16_le_slice(dst: &mut [u8], units: &[u16]) {
     debug_assert_eq!(dst.len(), units.len() * 2);
-    for (chunk, &u) in dst.as_chunks_mut::<2>().0.iter_mut().zip(units) {
-        *chunk = u.to_le_bytes();
+    let chunks = dst.as_chunks_mut::<2>().0;
+    let n = chunks.len().min(units.len());
+    for i in 0..n {
+        chunks[i] = units[i].to_le_bytes();
     }
 }
 
@@ -318,7 +330,7 @@ impl<'a> SliceWriter<'a> {
         true
     }
 
-    #[inline]
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     fn write_dir_header(
         &mut self,
@@ -364,7 +376,7 @@ impl<'a> SliceWriter<'a> {
         true
     }
 
-    #[inline]
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     fn write_entry(
         &mut self,
@@ -402,7 +414,10 @@ impl<'a> SliceWriter<'a> {
         } else {
             0
         };
-        let (fixed, name_dst) = buf.split_at_mut(ENTRY_FIXED_BYTES + 4);
+        let (fixed_slice, name_dst) = buf.split_at_mut(ENTRY_FIXED_BYTES + 4);
+        let Some(fixed) = fixed_slice.first_chunk_mut::<{ ENTRY_FIXED_BYTES + 4 }>() else {
+            return false;
+        };
         fixed[0] = u8::from(is_directory);
         fixed[1..9].copy_from_slice(&size_bytes.to_le_bytes());
         fixed[9..17].copy_from_slice(&alloc_bytes.to_le_bytes());

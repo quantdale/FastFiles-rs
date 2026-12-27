@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use ff_indexstore::identity::{FileId, VolumeRowId};
+use ff_indexstore::identity::{FileId, VolumeKey, VolumeRowId};
 use ff_ipc::handle::{EventGuard, OwnedHandle};
 use ff_ipc::pipe_framing::{
     FrameReadStatus, read_frame_overlapped_detailed_with_validator, write_frame_overlapped,
@@ -342,6 +342,9 @@ struct WatchedEntry {
 #[derive(Default)]
 struct WorkingSetState {
     touch_seq: u64,
+    revision: u64,
+    indexed_count: usize,
+    degraded_count: usize,
     directories: HashMap<Vec<u16>, WatchedEntry>,
     directory_watch_epoch: u64,
 }
@@ -359,9 +362,10 @@ impl WorkingSetState {
             .map(fold_ascii_char)
             .collect();
         self.touch_seq += 1;
+        self.revision = self.revision.wrapping_add(1);
         let seq = self.touch_seq;
 
-        self.directories.insert(
+        if let Some(prev) = self.directories.insert(
             key,
             WatchedEntry {
                 canonical_path,
@@ -369,8 +373,31 @@ impl WorkingSetState {
                 indexed_backed,
                 last_touch: seq,
             },
-        );
+        ) {
+            if prev.indexed_backed != indexed_backed {
+                if prev.indexed_backed {
+                    self.indexed_count = self.indexed_count.saturating_sub(1);
+                    self.degraded_count += 1;
+                } else {
+                    self.degraded_count = self.degraded_count.saturating_sub(1);
+                    self.indexed_count += 1;
+                }
+            }
+        } else if indexed_backed {
+            self.indexed_count += 1;
+        } else {
+            self.degraded_count += 1;
+        }
         self.evict_if_needed(indexed_backed, watcher);
+    }
+
+    fn clear_all(&mut self) {
+        if !self.directories.is_empty() {
+            self.directories.clear();
+            self.indexed_count = 0;
+            self.degraded_count = 0;
+            self.revision = self.revision.wrapping_add(1);
+        }
     }
 
     fn evict_if_needed(&mut self, indexed_backed: bool, watcher: &DirectoryWatcher) {
@@ -379,15 +406,12 @@ impl WorkingSetState {
         } else {
             K_MAX_DEGRADED_WATCHED_DIRECTORIES
         };
-        loop {
-            let count = self
-                .directories
-                .values()
-                .filter(|d| d.indexed_backed == indexed_backed)
-                .count();
-            if count <= limit {
-                break;
-            }
+        while (if indexed_backed {
+            self.indexed_count
+        } else {
+            self.degraded_count
+        }) > limit
+        {
             let oldest_key = self
                 .directories
                 .iter()
@@ -395,7 +419,14 @@ impl WorkingSetState {
                 .min_by_key(|(_, d)| d.last_touch)
                 .map(|(k, d)| (k.clone(), d.canonical_path.clone()));
             if let Some((key, canonical)) = oldest_key {
-                self.directories.remove(&key);
+                if let Some(removed) = self.directories.remove(&key) {
+                    if removed.indexed_backed {
+                        self.indexed_count = self.indexed_count.saturating_sub(1);
+                    } else {
+                        self.degraded_count = self.degraded_count.saturating_sub(1);
+                    }
+                    self.revision = self.revision.wrapping_add(1);
+                }
                 watcher.unwatch(&canonical);
             } else {
                 break;
@@ -425,6 +456,8 @@ pub struct UiServer {
     dir_workers: Mutex<Vec<JoinHandle<()>>>,
     search_coordinator: SearchCoordinator,
     working_set: Mutex<WorkingSetState>,
+    last_published_signature: Mutex<Option<(u64, u64)>>,
+    volume_drive_cache: Mutex<HashMap<VolumeKey, u16>>,
     last_privileged_status: Mutex<PrivilegedPathStatus>,
     last_volume_status_payload: Mutex<Vec<u8>>,
     activity_callback: Mutex<Option<ActivityCallback>>,
@@ -468,6 +501,8 @@ impl UiServer {
             dir_workers: Mutex::new(Vec::new()),
             search_coordinator: SearchCoordinator::new(),
             working_set: Mutex::new(WorkingSetState::default()),
+            last_published_signature: Mutex::new(None),
+            volume_drive_cache: Mutex::new(HashMap::new()),
             last_privileged_status: Mutex::new(PrivilegedPathStatus::Unavailable),
             last_volume_status_payload: Mutex::new(Vec::new()),
             activity_callback: Mutex::new(None),
@@ -593,12 +628,31 @@ impl UiServer {
         }
 
         self.storage_snapshot_publisher.clear();
-        self.working_set.lock().directories.clear();
+        self.working_set.lock().clear_all();
+        *self.last_published_signature.lock() = None;
+        self.volume_drive_cache.lock().clear();
+    }
+
+    fn resolve_drive_letter_cached(&self, key: &VolumeKey) -> Option<u16> {
+        if let Some(&drive) = self.volume_drive_cache.lock().get(key) {
+            return Some(drive);
+        }
+        let drive = resolve_drive_letter_for_volume_key(key)?;
+        self.volume_drive_cache.lock().insert(*key, drive);
+        Some(drive)
     }
 
     /// Exports bounded top-of-tree snapshot merged with active working-set
     /// directories, publishes a new kernel section, and broadcasts `NewGeneration`.
     pub fn publish_snapshot(&self) {
+        let publish_sig = (
+            self.pipeline.query_visible_epoch(),
+            self.working_set.lock().revision,
+        );
+        if *self.last_published_signature.lock() == Some(publish_sig) {
+            return;
+        }
+
         let mut pooled_map: BTreeMap<Vec<u16>, PooledSnapshotDirectory> = BTreeMap::new();
 
         if self.pipeline.has_indexed_entries() {
@@ -610,7 +664,7 @@ impl UiServer {
                 (K_INITIAL_INDEXED_EXPORT_DIRECTORIES / active_vols.len()).max(256)
             };
             for v in active_vols {
-                if let Some(drive) = resolve_drive_letter_for_volume_key(&v.key) {
+                if let Some(drive) = self.resolve_drive_letter_cached(&v.key) {
                     let prefix = [drive, b':' as u16];
                     let vol_dirs = self.pipeline.export_directory_snapshot_bounded_pooled(
                         v.row_id,
@@ -638,6 +692,7 @@ impl UiServer {
             pooled_map.iter().map(|(p, d)| (p.as_slice(), d)).collect();
         let gen_id = self.snapshot_publisher.publish_pooled_slice(&refs, None);
         if gen_id > 0 {
+            *self.last_published_signature.lock() = Some(publish_sig);
             self.broadcast_new_generation(gen_id);
         }
 
@@ -836,6 +891,7 @@ impl UiServer {
                 self.enqueue_directory_request(client.id, req.path);
             }
             UiMessageType::ReloadIndexingConfig => {
+                self.volume_drive_cache.lock().clear();
                 self.volume_manager.reload_settings();
                 self.background_crawler.notify_settings_changed();
             }
@@ -1092,7 +1148,7 @@ impl UiServer {
             if !vol.available {
                 continue;
             }
-            if let Some(drive) = resolve_drive_letter_for_volume_key(&vol.key)
+            if let Some(drive) = self.resolve_drive_letter_cached(&vol.key)
                 && fold_ascii_char(drive) == target_drive
             {
                 return Some((vol.row_id, vec![drive, b':' as u16]));
@@ -1151,6 +1207,10 @@ impl UiServer {
         };
 
         if updated {
+            {
+                let mut ws = self.working_set.lock();
+                ws.revision = ws.revision.wrapping_add(1);
+            }
             self.publish_snapshot();
         }
     }
@@ -1162,12 +1222,28 @@ impl UiServer {
             let mut ws = self.working_set.lock();
             ws.directory_watch_epoch = ws.directory_watch_epoch.wrapping_add(1);
             let before = ws.directories.len();
+            let mut removed_indexed = 0usize;
+            let mut removed_degraded = 0usize;
             ws.directories.retain(|_, entry| {
-                !normalized_roots
+                let drop_entry = normalized_roots
                     .iter()
-                    .any(|root| is_same_or_descendant_windows_path_u16(&entry.canonical_path, root))
+                    .any(|root| is_same_or_descendant_windows_path_u16(&entry.canonical_path, root));
+                if drop_entry {
+                    if entry.indexed_backed {
+                        removed_indexed += 1;
+                    } else {
+                        removed_degraded += 1;
+                    }
+                }
+                !drop_entry
             });
-            before.saturating_sub(ws.directories.len())
+            ws.indexed_count = ws.indexed_count.saturating_sub(removed_indexed);
+            ws.degraded_count = ws.degraded_count.saturating_sub(removed_degraded);
+            let removed = before.saturating_sub(ws.directories.len());
+            if removed > 0 {
+                ws.revision = ws.revision.wrapping_add(1);
+            }
+            removed
         };
 
         let mut unwatched_total = 0usize;
@@ -1537,6 +1613,48 @@ mod tests {
             .filter(|d| !d.indexed_backed)
             .count();
         assert_eq!(degraded_count, K_MAX_DEGRADED_WATCHED_DIRECTORIES);
+        assert_eq!(ws.degraded_count, K_MAX_DEGRADED_WATCHED_DIRECTORIES);
+        assert_eq!(ws.indexed_count, 0);
         watcher.unwatch_all();
+    }
+
+    #[test]
+    fn publish_snapshot_skips_noop_when_pipeline_and_working_set_unchanged() {
+        let pipeline = Arc::new(IndexPipeline::new());
+        let publisher = Arc::new(SnapshotPublisher::new());
+        let prefix = format!(r"Local\FastFiles.DirtyGateTest.{}", std::process::id());
+        assert!(publisher.start(99, Some(&prefix)));
+        let watcher = Arc::new(DirectoryWatcher::new());
+        let conn = Arc::new(crate::privileged_connection::PrivilegedConnection::new());
+        let volume_mgr = Arc::new(VolumeSessionManager::new(conn, Arc::clone(&pipeline)));
+        let crawler = Arc::new(BackgroundVolumeCrawler::new(
+            Arc::clone(&pipeline),
+            Arc::clone(&volume_mgr),
+        ));
+        let server = UiServer::new(pipeline, Arc::clone(&publisher), watcher, volume_mgr, crawler);
+
+        let initial_gen = publisher.current_generation();
+        server.publish_snapshot();
+        let after_first = publisher.current_generation();
+        assert_eq!(after_first, initial_gen + 1);
+
+        // Second publish with identical (query_visible_epoch, working_set_revision) is a no-op.
+        server.publish_snapshot();
+        assert_eq!(publisher.current_generation(), after_first);
+
+        // Touching working set bumps revision and triggers a fresh generation publish.
+        {
+            let mut ws = server.working_set.lock();
+            ws.touch_or_insert(
+                r"C:\Temp".encode_utf16().collect(),
+                SnapshotDirectory::default(),
+                false,
+                &server.watcher,
+            );
+        }
+        server.publish_snapshot();
+        assert_eq!(publisher.current_generation(), after_first + 1);
+
+        publisher.stop();
     }
 }

@@ -2,6 +2,7 @@
 //! (`FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_NO_RECALL`, `FileFullDirectoryInfo`
 //! with `FindFirstFileExW` fallback).
 
+use std::cell::RefCell;
 use std::mem::offset_of;
 use std::ptr;
 
@@ -20,13 +21,31 @@ use windows_sys::Win32::Storage::FileSystem::{
     OPEN_EXISTING, WIN32_FIND_DATAW,
 };
 
-use crate::win32_util::{RawHandleGuard, extended_api_path_u16, u16_to_wide_nul};
+use crate::win32_util::{RawHandleGuard, extended_api_path_u16};
 
 const K_ENUM_BUFFER_SIZE: usize = 64 * 1024;
 
 #[repr(C, align(8))]
 struct AlignedDirBuffer {
     bytes: [u8; K_ENUM_BUFFER_SIZE],
+}
+
+thread_local! {
+    static ENUM_BUFFER: RefCell<Box<AlignedDirBuffer>> = RefCell::new(Box::new(AlignedDirBuffer {
+        bytes: [0u8; K_ENUM_BUFFER_SIZE],
+    }));
+}
+
+fn build_entry_prefix(dir_api_path: &[u16]) -> Vec<u16> {
+    let mut entry_prefix = Vec::with_capacity(dir_api_path.len() + 1);
+    entry_prefix.extend_from_slice(dir_api_path);
+    if !entry_prefix.is_empty()
+        && entry_prefix.last().copied() != Some(b'\\' as u16)
+        && entry_prefix.last().copied() != Some(b'/' as u16)
+    {
+        entry_prefix.push(b'\\' as u16);
+    }
+    entry_prefix
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -177,16 +196,9 @@ fn enumerate_with_find_first(entry_prefix: &[u16]) -> EnumerationResult {
 #[must_use]
 pub fn enumerate_directory_degraded(directory_path: &[u16]) -> EnumerationResult {
     let mut result = EnumerationResult::default();
-    let dir_api_path = extended_api_path_u16(directory_path);
-    let mut entry_prefix = dir_api_path.clone();
-    if !entry_prefix.is_empty()
-        && entry_prefix.last().copied() != Some(b'\\' as u16)
-        && entry_prefix.last().copied() != Some(b'/' as u16)
-    {
-        entry_prefix.push(b'\\' as u16);
-    }
+    let mut wide_dir = extended_api_path_u16(directory_path);
+    wide_dir.push(0);
 
-    let wide_dir = u16_to_wide_nul(&dir_api_path);
     // SAFETY: `wide_dir` is NUL-terminated UTF-16; `FILE_FLAG_OPEN_NO_RECALL` prevents
     // hydrating cloud placeholder files.
     let raw_handle = unsafe {
@@ -204,127 +216,139 @@ pub fn enumerate_directory_degraded(directory_path: &[u16]) -> EnumerationResult
         // SAFETY: `GetLastError` reads thread-local last error from `CreateFileW`.
         let open_error = unsafe { GetLastError() };
         if is_fallback_enumeration_error(open_error) {
+            let entry_prefix = build_entry_prefix(&wide_dir[..wide_dir.len() - 1]);
             return enumerate_with_find_first(&entry_prefix);
         }
         result.status = classify_open_error(open_error);
         return result;
     };
 
-    let mut buffer = Box::new(AlignedDirBuffer {
-        bytes: [0u8; K_ENUM_BUFFER_SIZE],
-    });
     let min_record_bytes = offset_of!(FILE_FULL_DIR_INFO, FileName);
     let record_align = align_of::<FILE_FULL_DIR_INFO>();
+    let mut needs_fallback = false;
 
-    loop {
-        // SAFETY: `dir_handle` is a valid directory handle and `buffer.bytes` is aligned
-        // to `FILE_FULL_DIR_INFO` with size `K_ENUM_BUFFER_SIZE`.
-        let ok = unsafe {
-            GetFileInformationByHandleEx(
-                dir_handle.as_raw(),
-                FileFullDirectoryInfo,
-                buffer.bytes.as_mut_ptr().cast(),
-                K_ENUM_BUFFER_SIZE as u32,
-            )
-        };
-        if ok == 0 {
-            // SAFETY: `GetLastError` reads thread-local last error from `GetFileInformationByHandleEx`.
-            let enum_error = unsafe { GetLastError() };
-            if enum_error == ERROR_NO_MORE_FILES {
-                result.status = EnumerationStatus::Success;
+    ENUM_BUFFER.with(|cell| {
+        let mut buffer = cell.borrow_mut();
+        loop {
+            // SAFETY: `dir_handle` is a valid directory handle and `buffer.bytes` is aligned
+            // to `FILE_FULL_DIR_INFO` with size `K_ENUM_BUFFER_SIZE`.
+            let ok = unsafe {
+                GetFileInformationByHandleEx(
+                    dir_handle.as_raw(),
+                    FileFullDirectoryInfo,
+                    buffer.bytes.as_mut_ptr().cast(),
+                    K_ENUM_BUFFER_SIZE as u32,
+                )
+            };
+            if ok == 0 {
+                // SAFETY: `GetLastError` reads thread-local last error from `GetFileInformationByHandleEx`.
+                let enum_error = unsafe { GetLastError() };
+                if enum_error == ERROR_NO_MORE_FILES {
+                    result.status = EnumerationStatus::Success;
+                    break;
+                }
+                if is_fallback_enumeration_error(enum_error) {
+                    needs_fallback = true;
+                    break;
+                }
+                result.entries.clear();
+                result.status = classify_open_error(enum_error);
                 break;
             }
-            if is_fallback_enumeration_error(enum_error) {
-                drop(dir_handle);
-                return enumerate_with_find_first(&entry_prefix);
-            }
-            result.entries.clear();
-            result.status = classify_open_error(enum_error);
-            break;
-        }
 
-        let mut offset = 0usize;
-        loop {
-            if offset > K_ENUM_BUFFER_SIZE || K_ENUM_BUFFER_SIZE - offset < min_record_bytes {
-                result.entries.clear();
-                result.status = EnumerationStatus::IoError;
-                return result;
+            if result.entries.is_empty() {
+                result.entries.reserve(32);
             }
-            // SAFETY: `offset` is bounded within `buffer.bytes` and aligned to `record_align`.
-            let info = unsafe {
-                &*(buffer
-                    .bytes
-                    .as_ptr()
-                    .add(offset)
-                    .cast::<FILE_FULL_DIR_INFO>())
-            };
-            let remaining_bytes = K_ENUM_BUFFER_SIZE - offset;
-            let record_limit = if info.NextEntryOffset != 0 {
-                let next = info.NextEntryOffset as usize;
-                if next < min_record_bytes
-                    || !next.is_multiple_of(record_align)
-                    || next > remaining_bytes
+
+            let mut offset = 0usize;
+            loop {
+                if offset > K_ENUM_BUFFER_SIZE || K_ENUM_BUFFER_SIZE - offset < min_record_bytes {
+                    result.entries.clear();
+                    result.status = EnumerationStatus::IoError;
+                    return;
+                }
+                // SAFETY: `offset` is bounded within `buffer.bytes` and aligned to `record_align`.
+                let info = unsafe {
+                    &*(buffer
+                        .bytes
+                        .as_ptr()
+                        .add(offset)
+                        .cast::<FILE_FULL_DIR_INFO>())
+                };
+                let remaining_bytes = K_ENUM_BUFFER_SIZE - offset;
+                let record_limit = if info.NextEntryOffset != 0 {
+                    let next = info.NextEntryOffset as usize;
+                    if next < min_record_bytes
+                        || !next.is_multiple_of(record_align)
+                        || next > remaining_bytes
+                    {
+                        result.entries.clear();
+                        result.status = EnumerationStatus::IoError;
+                        return;
+                    }
+                    next
+                } else {
+                    remaining_bytes
+                };
+
+                let name_bytes = info.FileNameLength as usize;
+                if name_bytes == 0
+                    || !name_bytes.is_multiple_of(2)
+                    || name_bytes > record_limit - min_record_bytes
                 {
                     result.entries.clear();
                     result.status = EnumerationStatus::IoError;
-                    return result;
+                    return;
                 }
-                next
-            } else {
-                remaining_bytes
-            };
 
-            let name_bytes = info.FileNameLength as usize;
-            if name_bytes == 0
-                || !name_bytes.is_multiple_of(2)
-                || name_bytes > record_limit - min_record_bytes
-            {
-                result.entries.clear();
-                result.status = EnumerationStatus::IoError;
-                return result;
-            }
-
-            let name_chars = name_bytes / 2;
-            // SAFETY: `info.FileName` has `name_chars` UTF-16 code units inside `record_limit`.
-            let name_slice =
-                unsafe { std::slice::from_raw_parts(info.FileName.as_ptr(), name_chars) };
-            if !is_dot_or_dotdot(name_slice) {
-                let is_directory = (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-                let (size_bytes, allocated_size_bytes, allocated_size_known) = if is_directory {
-                    (0, 0, false)
-                } else {
-                    let sz = if info.EndOfFile >= 0 {
-                        info.EndOfFile as u64
+                let name_chars = name_bytes / 2;
+                // SAFETY: `info.FileName` has `name_chars` UTF-16 code units inside `record_limit`.
+                let name_slice =
+                    unsafe { std::slice::from_raw_parts(info.FileName.as_ptr(), name_chars) };
+                if !is_dot_or_dotdot(name_slice) {
+                    let is_directory = (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                    let (size_bytes, allocated_size_bytes, allocated_size_known) = if is_directory {
+                        (0, 0, false)
                     } else {
-                        0
+                        let sz = if info.EndOfFile >= 0 {
+                            info.EndOfFile as u64
+                        } else {
+                            0
+                        };
+                        let alloc_known = info.AllocationSize >= 0;
+                        let alloc = if alloc_known {
+                            info.AllocationSize as u64
+                        } else {
+                            0
+                        };
+                        (sz, alloc, alloc_known)
                     };
-                    let alloc_known = info.AllocationSize >= 0;
-                    let alloc = if alloc_known {
-                        info.AllocationSize as u64
-                    } else {
-                        0
-                    };
-                    (sz, alloc, alloc_known)
-                };
 
-                result.entries.push(DirectoryEntry {
-                    name: name_slice.to_vec(),
-                    is_directory,
-                    accessible: true,
-                    size_bytes,
-                    allocated_size_bytes,
-                    allocated_size_known,
-                    creation_time: info.CreationTime as u64,
-                    last_modified_time: info.LastWriteTime as u64,
-                    attributes: info.FileAttributes,
-                });
-            }
+                    result.entries.push(DirectoryEntry {
+                        name: name_slice.to_vec(),
+                        is_directory,
+                        accessible: true,
+                        size_bytes,
+                        allocated_size_bytes,
+                        allocated_size_known,
+                        creation_time: info.CreationTime as u64,
+                        last_modified_time: info.LastWriteTime as u64,
+                        attributes: info.FileAttributes,
+                    });
+                }
 
-            if info.NextEntryOffset == 0 {
-                break;
+                if info.NextEntryOffset == 0 {
+                    break;
+                }
+                offset += info.NextEntryOffset as usize;
             }
-            offset += info.NextEntryOffset as usize;
         }
+    });
+
+    if needs_fallback {
+        drop(dir_handle);
+        let entry_prefix = build_entry_prefix(&wide_dir[..wide_dir.len() - 1]);
+        return enumerate_with_find_first(&entry_prefix);
     }
 
     result

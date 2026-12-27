@@ -44,7 +44,7 @@ use ff_protocol::ui_protocol::{
     K_MAX_INDEXED_SEARCH_QUERY_LENGTH_CHARS, K_MAX_INDEXED_SEARCH_RESULT_COUNT,
     K_MAX_PATH_LENGTH_CHARS, is_indexed_search_scope_valid, is_indexed_search_sort_valid,
 };
-use ff_protocol::windows_path::compare_windows_path_u16;
+use ff_protocol::windows_path::{compare_windows_path_u16, windows_path_equal_u16};
 use ff_search::needle::{compare_ordinal_u16, fold_ascii_u16};
 use ff_search::path::same_volume;
 use ff_search::query::{Candidate, CandidateView, FilterRegistry, Query, parse_query};
@@ -205,6 +205,313 @@ struct ReconciliationPassState {
     incomplete: bool,
 }
 
+#[derive(Clone)]
+struct CompiledRule {
+    path_u16: Vec<u16>,
+    utf8_len: usize,
+    include: bool,
+}
+
+#[derive(Clone)]
+enum CachedDirRule {
+    SubtreeUniform(bool),
+    HasDescendantRules {
+        self_included: bool,
+        path_u16: Vec<u16>,
+    },
+}
+
+#[derive(Clone)]
+struct CompiledVolumeRules {
+    enabled: bool,
+    prefix_u16: Vec<u16>,
+    rules: Vec<CompiledRule>,
+    dir_cache: HashMap<FileId, CachedDirRule>,
+}
+
+impl CompiledVolumeRules {
+    fn from_setting(setting: &VolumeSetting) -> Self {
+        let mut prefix_u16: Vec<u16> = setting.key.encode_utf16().collect();
+        if !prefix_u16.is_empty() && prefix_u16.last().copied() != Some(b'\\' as u16) {
+            prefix_u16.push(b'\\' as u16);
+        }
+        let rules = setting
+            .rules
+            .iter()
+            .filter_map(|r| {
+                let trimmed = r.path.trim_end_matches(['\\', '/']);
+                if trimmed.is_empty() {
+                    return None;
+                }
+                Some(CompiledRule {
+                    path_u16: trimmed.encode_utf16().collect(),
+                    utf8_len: trimmed.len(),
+                    include: r.include,
+                })
+            })
+            .collect();
+        Self {
+            enabled: setting.enabled,
+            prefix_u16,
+            rules,
+            dir_cache: HashMap::new(),
+        }
+    }
+
+    fn eval_path(&self, canonical_u16: &[u16]) -> (bool, bool) {
+        if !self.enabled {
+            return (false, false);
+        }
+        let mut included = true;
+        let mut longest_utf8 = 0usize;
+        let mut has_descendant_rule = false;
+
+        let base = if canonical_u16.last().copied() == Some(b'\\' as u16) {
+            &canonical_u16[..canonical_u16.len() - 1]
+        } else {
+            canonical_u16
+        };
+        if base.is_empty() {
+            has_descendant_rule = !self.rules.is_empty();
+        }
+
+        for rule in &self.rules {
+            let rlen = rule.path_u16.len();
+            if canonical_u16.len() >= rlen && rule.utf8_len >= longest_utf8 {
+                let boundary = canonical_u16.len() == rlen
+                    || canonical_u16[rlen] == b'\\' as u16
+                    || canonical_u16[rlen] == b'/' as u16;
+                if boundary && windows_path_equal_u16(&canonical_u16[..rlen], &rule.path_u16) {
+                    longest_utf8 = rule.utf8_len;
+                    included = rule.include;
+                }
+            }
+            if !has_descendant_rule && rlen > base.len() {
+                let next_ch = rule.path_u16[base.len()];
+                if (next_ch == b'\\' as u16 || next_ch == b'/' as u16)
+                    && windows_path_equal_u16(&rule.path_u16[..base.len()], base)
+                {
+                    has_descendant_rule = true;
+                }
+            }
+        }
+        (included, has_descendant_rule)
+    }
+
+    fn clear_cache(&mut self) {
+        self.dir_cache.clear();
+    }
+
+    #[inline]
+    fn is_record_included_fast(
+        &mut self,
+        projection: &Projection,
+        volume_id: VolumeRowId,
+        record: &EntryRecord,
+        scratch: &mut Vec<u16>,
+    ) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        if self.rules.is_empty() {
+            return true;
+        }
+        if (record.attributes & K_FILE_ATTRIBUTE_DIRECTORY) == 0
+            && record.parent_id != record.id
+            && let Some(CachedDirRule::SubtreeUniform(inc)) = self.dir_cache.get(&record.parent_id)
+        {
+            return *inc;
+        }
+        self.is_entry_included(projection, volume_id, record.id, scratch)
+    }
+
+    fn is_entry_included(
+        &mut self,
+        projection: &Projection,
+        volume_id: VolumeRowId,
+        frn: FileId,
+        scratch: &mut Vec<u16>,
+    ) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        if self.rules.is_empty() {
+            return true;
+        }
+        let Some(entry) = projection.find(volume_id, frn) else {
+            return true;
+        };
+        let is_dir = (entry.attributes & K_FILE_ATTRIBUTE_DIRECTORY) != 0;
+
+        if entry.parent_frn == entry.frn {
+            if let Some(cached) = self.dir_cache.get(&frn) {
+                return match cached {
+                    CachedDirRule::SubtreeUniform(inc) => *inc,
+                    CachedDirRule::HasDescendantRules { self_included, .. } => *self_included,
+                };
+            }
+            let root_path: &[u16] = if !self.prefix_u16.is_empty() {
+                &self.prefix_u16
+            } else {
+                projection.names().get(entry.name_id)
+            };
+            let (inc, has_desc) = self.eval_path(root_path);
+            let state = if has_desc {
+                CachedDirRule::HasDescendantRules {
+                    self_included: inc,
+                    path_u16: root_path.to_vec(),
+                }
+            } else {
+                CachedDirRule::SubtreeUniform(inc)
+            };
+            self.dir_cache.insert(frn, state);
+            return inc;
+        }
+
+        if is_dir && let Some(cached) = self.dir_cache.get(&frn) {
+            return match cached {
+                CachedDirRule::SubtreeUniform(inc) => *inc,
+                CachedDirRule::HasDescendantRules { self_included, .. } => *self_included,
+            };
+        }
+
+        if let Some(parent_state) = self.dir_cache.get(&entry.parent_frn) {
+            match parent_state {
+                CachedDirRule::SubtreeUniform(inc) => {
+                    let inc = *inc;
+                    if is_dir {
+                        self.dir_cache.insert(frn, CachedDirRule::SubtreeUniform(inc));
+                    }
+                    return inc;
+                }
+                CachedDirRule::HasDescendantRules { path_u16, .. } => {
+                    let name = projection.names().get(entry.name_id);
+                    scratch.clear();
+                    scratch.extend_from_slice(path_u16);
+                    if !name.is_empty() {
+                        if !scratch.is_empty() && scratch.last().copied() != Some(b'\\' as u16) {
+                            scratch.push(b'\\' as u16);
+                        }
+                        scratch.extend_from_slice(name);
+                    }
+                    let (inc, has_desc) = self.eval_path(scratch);
+                    if is_dir {
+                        let state = if has_desc {
+                            CachedDirRule::HasDescendantRules {
+                                self_included: inc,
+                                path_u16: scratch.clone(),
+                            }
+                        } else {
+                            CachedDirRule::SubtreeUniform(inc)
+                        };
+                        self.dir_cache.insert(frn, state);
+                    }
+                    return inc;
+                }
+            }
+        }
+
+        // Cold path: walk ancestors upward until a cached dir or volume root is found.
+        let max_depth = projection.entry_count().min(4096);
+        let mut chain: Vec<(FileId, u32, bool)> = Vec::with_capacity(16);
+        chain.push((frn, entry.name_id, is_dir));
+        let mut cur_frn = entry.parent_frn;
+        let mut cycle_guard: Option<HashSet<FileId>> = None;
+
+        let anchor = loop {
+            if let Some(cached) = self.dir_cache.get(&cur_frn) {
+                break cached.clone();
+            }
+            if chain.len() > max_depth {
+                return true;
+            }
+            let already_seen = if let Some(ref mut set) = cycle_guard {
+                !set.insert(cur_frn)
+            } else if chain.iter().any(|(id, _, _)| *id == cur_frn) {
+                true
+            } else {
+                if chain.len() >= 32 {
+                    let mut set = HashSet::with_capacity(64);
+                    for &(id, _, _) in &chain {
+                        set.insert(id);
+                    }
+                    set.insert(cur_frn);
+                    cycle_guard = Some(set);
+                }
+                false
+            };
+            if already_seen {
+                return true;
+            }
+
+            let Some(cur_entry) = projection.find(volume_id, cur_frn) else {
+                // Missing ancestor -> `!reached_root` -> fail-open include without caching.
+                return true;
+            };
+            if cur_entry.parent_frn == cur_entry.frn {
+                let root_path: &[u16] = if !self.prefix_u16.is_empty() {
+                    &self.prefix_u16
+                } else {
+                    projection.names().get(cur_entry.name_id)
+                };
+                let (inc, has_desc) = self.eval_path(root_path);
+                let root_state = if has_desc {
+                    CachedDirRule::HasDescendantRules {
+                        self_included: inc,
+                        path_u16: root_path.to_vec(),
+                    }
+                } else {
+                    CachedDirRule::SubtreeUniform(inc)
+                };
+                self.dir_cache.insert(cur_frn, root_state.clone());
+                break root_state;
+            }
+            let cur_is_dir = (cur_entry.attributes & K_FILE_ATTRIBUTE_DIRECTORY) != 0;
+            chain.push((cur_frn, cur_entry.name_id, cur_is_dir));
+            cur_frn = cur_entry.parent_frn;
+        };
+
+        let mut cur_state = anchor;
+        let mut last_included = true;
+        for &(node_frn, node_name_id, node_is_dir) in chain.iter().rev() {
+            match cur_state {
+                CachedDirRule::SubtreeUniform(inc) => {
+                    last_included = inc;
+                    if node_is_dir {
+                        self.dir_cache
+                            .insert(node_frn, CachedDirRule::SubtreeUniform(inc));
+                    }
+                }
+                CachedDirRule::HasDescendantRules { ref path_u16, .. } => {
+                    let name = projection.names().get(node_name_id);
+                    scratch.clear();
+                    scratch.extend_from_slice(path_u16);
+                    if !name.is_empty() {
+                        if !scratch.is_empty() && scratch.last().copied() != Some(b'\\' as u16) {
+                            scratch.push(b'\\' as u16);
+                        }
+                        scratch.extend_from_slice(name);
+                    }
+                    let (inc, has_desc) = self.eval_path(scratch);
+                    last_included = inc;
+                    cur_state = if has_desc {
+                        CachedDirRule::HasDescendantRules {
+                            self_included: inc,
+                            path_u16: scratch.clone(),
+                        }
+                    } else {
+                        CachedDirRule::SubtreeUniform(inc)
+                    };
+                    if node_is_dir {
+                        self.dir_cache.insert(node_frn, cur_state.clone());
+                    }
+                }
+            }
+        }
+        last_included
+    }
+}
+
 struct PipelineState {
     store: Store,
     projection: Projection,
@@ -218,6 +525,7 @@ struct PipelineState {
     volume_data_epochs: HashMap<VolumeRowId, u64>,
     volume_configuration_epochs: HashMap<VolumeRowId, u64>,
     volume_rules: HashMap<VolumeRowId, VolumeSetting>,
+    compiled_volume_rules: HashMap<VolumeRowId, CompiledVolumeRules>,
     records_since_analyze: u64,
     projection_memory_warning_issued: bool,
     reconciliation_seen: HashMap<VolumeRowId, ReconciliationPassState>,
@@ -312,6 +620,7 @@ impl IndexPipeline {
                 volume_data_epochs: HashMap::new(),
                 volume_configuration_epochs: HashMap::new(),
                 volume_rules: HashMap::new(),
+                compiled_volume_rules: HashMap::new(),
                 records_since_analyze: 0,
                 projection_memory_warning_issued: false,
                 reconciliation_seen: HashMap::new(),
@@ -517,6 +826,9 @@ impl IndexPipeline {
         s.volume_configuration_epochs.clear();
         s.cached_volume_prefixes.clear();
         s.cached_volume_root_frns.clear();
+        for compiled in s.compiled_volume_rules.values_mut() {
+            compiled.clear_cache();
+        }
         let existing_volumes = s.store.get_all_volumes_without_entry_counts();
         advance_query_visible_epoch_locked(
             &mut s,
@@ -580,6 +892,7 @@ impl IndexPipeline {
         s.projection = Projection::new();
         s.reconciliation_seen.clear();
         s.volume_rules.clear();
+        s.compiled_volume_rules.clear();
         s.cached_volume_prefixes.clear();
         s.cached_volume_root_frns.clear();
         s.volume_data_epochs.clear();
@@ -629,6 +942,11 @@ impl IndexPipeline {
         injector: Option<ProjectionAllocFaultInjector>,
     ) {
         self.state.lock().projection_alloc_fault_injector = injector;
+    }
+
+    #[must_use]
+    pub fn query_visible_epoch(&self) -> u64 {
+        self.counters.query_visible_epoch.load(Ordering::Acquire)
     }
 
     #[must_use]
@@ -829,16 +1147,20 @@ impl IndexPipeline {
                 let PipelineState {
                     ref store,
                     ref mut projection,
-                    ref volume_rules,
+                    ref mut compiled_volume_rules,
                     ref secondary_pruning_fault_injector,
                     ..
                 } = *s;
                 let mut rebuild_ok =
                     projection.rebuild_volume_from_store(store, meta.row_id, meta.entry_count);
-                if rebuild_ok && let Some(setting) = volume_rules.get(&meta.row_id).cloned() {
+                if rebuild_ok
+                    && let Some(compiled) = compiled_volume_rules.get_mut(&meta.row_id)
+                {
+                    compiled.clear_cache();
                     let mut rule_excluded = Vec::new();
+                    let mut scratch = Vec::with_capacity(256);
                     let read_ok = store.for_each_entry(meta.row_id, |rec| {
-                        if !is_entry_included_with(projection, Some(&setting), meta.row_id, rec.id)
+                        if !compiled.is_entry_included(projection, meta.row_id, rec.id, &mut scratch)
                         {
                             rule_excluded.push(EntryChange::remove(rec.id));
                         }
@@ -943,7 +1265,9 @@ impl IndexPipeline {
         {
             return;
         }
+        let compiled = CompiledVolumeRules::from_setting(&setting);
         s.volume_rules.insert(volume_id, setting);
+        s.compiled_volume_rules.insert(volume_id, compiled);
         let any_custom_rules = s
             .volume_rules
             .values()
@@ -1004,23 +1328,55 @@ impl IndexPipeline {
         }
         maybe_report_projection_memory_pressure_locked(&mut s);
 
-        let setting_opt = s.volume_rules.get(&volume_id).cloned();
         let mut rule_excluded = Vec::new();
         {
             let PipelineState {
                 ref projection,
                 ref mut reconciliation_seen,
+                ref mut compiled_volume_rules,
                 ..
             } = *s;
             let mut reconciling = reconciliation_seen.get_mut(&volume_id);
-            if let Some(ref setting) = setting_opt {
+            if let Some(compiled) = compiled_volume_rules.get_mut(&volume_id) {
+                if !compiled.dir_cache.is_empty()
+                    && changes
+                        .iter()
+                        .any(|c| compiled.dir_cache.contains_key(&c.record.id))
+                {
+                    compiled.clear_cache();
+                }
+                let mut scratch = Vec::with_capacity(256);
+                let mut last_uniform_parent: Option<(FileId, bool)> = None;
                 for change in changes {
-                    let included = is_entry_included_with(
-                        projection,
-                        Some(setting),
-                        volume_id,
-                        change.record.id,
-                    );
+                    let included = if (change.record.attributes & K_FILE_ATTRIBUTE_DIRECTORY) == 0
+                        && change.record.parent_id != change.record.id
+                    {
+                        if let Some((cached_parent, cached_inc)) = last_uniform_parent
+                            && cached_parent == change.record.parent_id
+                        {
+                            cached_inc
+                        } else if let Some(CachedDirRule::SubtreeUniform(inc)) =
+                            compiled.dir_cache.get(&change.record.parent_id)
+                        {
+                            let inc = *inc;
+                            last_uniform_parent = Some((change.record.parent_id, inc));
+                            inc
+                        } else {
+                            compiled.is_record_included_fast(
+                                projection,
+                                volume_id,
+                                &change.record,
+                                &mut scratch,
+                            )
+                        }
+                    } else {
+                        compiled.is_record_included_fast(
+                            projection,
+                            volume_id,
+                            &change.record,
+                            &mut scratch,
+                        )
+                    };
                     if let Some(rec) = reconciling.as_deref_mut()
                         && !rec.incomplete
                         && included
@@ -1198,26 +1554,36 @@ impl IndexPipeline {
             }
 
             let mut needs_recon = false;
-            let setting_opt = s.volume_rules.get(&volume_id).cloned();
             let mut rule_excluded = Vec::new();
             {
                 let PipelineState {
                     ref projection,
                     ref mut reconciliation_seen,
+                    ref mut compiled_volume_rules,
                     ..
                 } = *s;
                 let mut reconciling = reconciliation_seen.get_mut(&volume_id);
-                if let Some(ref setting) = setting_opt {
+                if let Some(compiled) = compiled_volume_rules.get_mut(&volume_id) {
+                    if !compiled.dir_cache.is_empty()
+                        && changes.iter().any(|c| {
+                            c.kind == EntryChangeKind::Remove
+                                || (c.record.attributes & K_FILE_ATTRIBUTE_DIRECTORY) != 0
+                                || compiled.dir_cache.contains_key(&c.record.id)
+                        })
+                    {
+                        compiled.clear_cache();
+                    }
                     let mut excluded_frns = HashSet::new();
+                    let mut scratch = Vec::with_capacity(256);
                     for change in changes {
                         if change.kind != EntryChangeKind::Upsert {
                             continue;
                         }
-                        if is_entry_included_with(
+                        if compiled.is_entry_included(
                             projection,
-                            Some(setting),
                             volume_id,
                             change.record.id,
+                            &mut scratch,
                         ) {
                             if let Some(rec) = reconciling.as_deref_mut()
                                 && !rec.incomplete
@@ -1399,6 +1765,8 @@ impl IndexPipeline {
         }
         s.reconciliation_seen.remove(&id);
         s.cached_volume_root_frns.remove(&id);
+        s.volume_rules.remove(&id);
+        s.compiled_volume_rules.remove(&id);
         s.projection.remove_volume(id, true);
         advance_query_visible_epoch_locked(
             &mut s,
@@ -1445,19 +1813,21 @@ impl IndexPipeline {
             return;
         }
 
-        let setting_opt = s.volume_rules.get(&id).cloned();
         let mut removals = Vec::new();
         {
             let PipelineState {
                 ref projection,
                 ref reconciliation_seen,
+                ref mut compiled_volume_rules,
                 ..
             } = *s;
             let seen = &reconciliation_seen.get(&id).expect("checked above").seen;
+            let mut compiled_opt = compiled_volume_rules.get_mut(&id);
+            let mut scratch = Vec::with_capacity(256);
             for existing_id in existing_ids {
                 let not_seen = !seen.contains(&existing_id);
-                let excluded = setting_opt.as_ref().is_some_and(|setting| {
-                    !is_entry_included_with(projection, Some(setting), id, existing_id)
+                let excluded = compiled_opt.as_deref_mut().is_some_and(|compiled| {
+                    !compiled.is_entry_included(projection, id, existing_id, &mut scratch)
                 });
                 if not_seen || excluded {
                     removals.push(EntryChange::remove(existing_id));
@@ -1728,109 +2098,59 @@ impl IndexPipeline {
             }
         }
 
-        let mut bounded: BTreeMap<DepthPathKey, PooledSnapshotDirectory> = BTreeMap::new();
-        let max_walk_depth = (s.projection.entry_count() + 1).min(4096);
-        let mut segments_reversed: Vec<&[u16]> = Vec::with_capacity(32);
-        let mut stack_visited = [FileId::default(); 32];
-        let mut visited_frns: HashSet<FileId> = HashSet::new();
+        let Some(root_frn) = find_volume_root_frn_locked(&mut s, id) else {
+            return BTreeMap::new();
+        };
+        let Some(root_entry) = s.projection.find(id, root_frn) else {
+            return BTreeMap::new();
+        };
+        let root_parent_frn = root_entry.parent_frn;
 
-        s.projection.for_each_entry(|key, entry| {
-            if key.volume_row_id != id || (entry.attributes & K_FILE_ATTRIBUTE_DIRECTORY) == 0 {
-                return;
+        let mut frontier: BTreeMap<DepthPathKey, (FileId, FileId)> = BTreeMap::new();
+        frontier.insert(
+            DepthPathKey {
+                depth: 0,
+                path: root_path_prefix.to_vec(),
+            },
+            (root_frn, root_parent_frn),
+        );
+        let mut visited_dirs: HashSet<FileId> = HashSet::with_capacity(max_directories.min(4096));
+        let mut result: BTreeMap<Vec<u16>, PooledSnapshotDirectory> = BTreeMap::new();
+
+        while let Some((first_key, (dir_frn, dir_parent_frn))) = frontier.pop_first() {
+            if result.len() >= max_directories {
+                break;
             }
-            let (path_depth, full_path) = if entry.parent_frn == entry.frn {
-                (0usize, root_path_prefix.to_vec())
-            } else {
-                segments_reversed.clear();
-                let mut cur = entry;
-                let mut total_chars = root_path_prefix.len();
-                let mut depth_acc = 0usize;
-                let mut stack_count = 0usize;
-                let mut using_heap = false;
-                visited_frns.clear();
-
-                for _ in 0..max_walk_depth {
-                    if cur.parent_frn == cur.frn {
-                        break;
-                    }
-                    if !using_heap {
-                        if stack_visited[..stack_count].contains(&cur.frn) {
-                            break;
-                        }
-                        if stack_count < stack_visited.len() {
-                            stack_visited[stack_count] = cur.frn;
-                            stack_count += 1;
-                        } else {
-                            using_heap = true;
-                            visited_frns.reserve(stack_visited.len() * 2);
-                            for &fid in &stack_visited[..stack_count] {
-                                visited_frns.insert(fid);
-                            }
-                            if !visited_frns.insert(cur.frn) {
-                                break;
-                            }
-                        }
-                    } else if !visited_frns.insert(cur.frn) {
-                        break;
-                    }
-
-                    let seg = s.projection.names().get(cur.name_id);
-                    segments_reversed.push(seg);
-                    if !seg.is_empty() {
-                        depth_acc += 1;
-                    }
-                    total_chars += 1 + seg.len();
-                    let Some(parent) = s.projection.find(id, cur.parent_frn) else {
-                        break;
-                    };
-                    cur = parent;
-                }
-
-                if bounded.len() >= max_directories
-                    && bounded
-                        .last_key_value()
-                        .is_some_and(|(last_k, _)| depth_acc > last_k.depth)
-                {
-                    return;
-                }
-
-                let mut fp = Vec::with_capacity(total_chars);
-                fp.extend_from_slice(root_path_prefix);
-                for seg in segments_reversed.iter().rev() {
-                    if !seg.is_empty() {
-                        fp.push(b'\\' as u16);
-                        fp.extend_from_slice(seg);
-                    }
-                }
-                (depth_acc, fp)
-            };
-
-            let dir_key = DepthPathKey {
-                depth: path_depth,
-                path: full_path,
-            };
-            if bounded.len() >= max_directories
-                && bounded
-                    .last_key_value()
-                    .is_some_and(|(last_k, _)| dir_key >= *last_k)
-            {
-                return;
+            if !visited_dirs.insert(dir_frn) {
+                continue;
             }
 
-            let mut builder = PooledSnapshotDirectoryBuilder::new();
+            let children = s.projection.child_indices(id, dir_frn);
+            let mut builder = PooledSnapshotDirectoryBuilder::with_capacity(
+                children.len(),
+                children.len().saturating_mul(18),
+            );
             builder.set_status(DirectoryEnumerationStatus::Success);
             builder.set_identity(
-                entry.volume_row_id.0,
-                entry.frn.low,
-                entry.frn.high,
-                entry.parent_frn.low,
-                entry.parent_frn.high,
+                id.0,
+                dir_frn.low,
+                dir_frn.high,
+                dir_parent_frn.low,
+                dir_parent_frn.high,
             );
-            for &child_index in s.projection.child_indices(id, entry.frn) {
+            let remaining_budget = max_directories - result.len();
+            let frontier_cap = remaining_budget.saturating_sub(1);
+
+            for &child_index in children {
                 let child = s.projection.entry_at(child_index);
+                if child.frn == dir_frn {
+                    continue;
+                }
+                let child_name = s.projection.names().get(child.name_id);
+                let is_dir = (child.attributes & K_FILE_ATTRIBUTE_DIRECTORY) != 0;
                 let _ = builder.add_entry(
-                    s.projection.names().get(child.name_id),
-                    (child.attributes & K_FILE_ATTRIBUTE_DIRECTORY) != 0,
+                    child_name,
+                    is_dir,
                     child.size_bytes,
                     child.allocated_size_bytes,
                     child.allocated_size_known,
@@ -1843,16 +2163,33 @@ impl IndexPipeline {
                     child.parent_frn.low,
                     child.parent_frn.high,
                 );
+                if is_dir
+                    && frontier_cap > 0
+                    && !visited_dirs.contains(&child.frn)
+                    && !child_name.is_empty()
+                {
+                    let mut child_path =
+                        Vec::with_capacity(first_key.path.len() + 1 + child_name.len());
+                    child_path.extend_from_slice(&first_key.path);
+                    child_path.push(b'\\' as u16);
+                    child_path.extend_from_slice(child_name);
+                    let child_key = DepthPathKey {
+                        depth: first_key.depth + 1,
+                        path: child_path,
+                    };
+                    let should_add = frontier.len() < frontier_cap
+                        || frontier
+                            .last_key_value()
+                            .is_some_and(|(last_k, _)| child_key < *last_k);
+                    if should_add {
+                        frontier.insert(child_key, (child.frn, child.parent_frn));
+                        if frontier.len() > frontier_cap {
+                            let _ = frontier.pop_last();
+                        }
+                    }
+                }
             }
-            bounded.insert(dir_key, builder.build());
-            if bounded.len() > max_directories {
-                let _ = bounded.pop_last();
-            }
-        });
-
-        let mut result = BTreeMap::new();
-        for (k, v) in bounded {
-            result.insert(k.path, v);
+            result.insert(first_key.path, builder.build());
         }
         result
     }
@@ -2077,7 +2414,7 @@ impl IndexPipeline {
         }
         let all_vols = s.store.get_all_volumes_without_entry_counts();
         let mut target_volume_id = VolumeRowId(0);
-        let mut volume_setting_opt: Option<VolumeSetting> = None;
+        let mut compiled_rules_opt: Option<CompiledVolumeRules> = None;
 
         for meta in all_vols {
             let mut prefix = Vec::new();
@@ -2097,7 +2434,7 @@ impl IndexPipeline {
                 if let Some(rule) = s.volume_rules.get(&meta.row_id)
                     && !rule.rules.is_empty()
                 {
-                    volume_setting_opt = Some(rule.clone());
+                    compiled_rules_opt = Some(CompiledVolumeRules::from_setting(rule));
                 }
                 break;
             }
@@ -2164,17 +2501,28 @@ impl IndexPipeline {
             frn: FileId,
             node_idx: u32,
             dir_path: Vec<u16>,
+            check_rules: bool,
             depth: usize,
         }
+        let (root_included, root_has_desc) = compiled_rules_opt
+            .as_ref()
+            .map_or((true, false), |compiled| {
+                compiled.eval_path(&root_match.canonical_path)
+            });
+        if !root_included && !root_has_desc {
+            return None;
+        }
+        let root_check_rules = root_has_desc;
         let mut queue = VecDeque::new();
         queue.push_back(BfsDir {
             frn: root_match.frn,
             node_idx: 0,
-            dir_path: if volume_setting_opt.is_some() {
+            dir_path: if root_check_rules {
                 root_match.canonical_path
             } else {
                 Vec::new()
             },
+            check_rules: root_check_rules,
             depth: 0,
         });
         let mut visited = HashSet::with_capacity(4096);
@@ -2182,6 +2530,7 @@ impl IndexPipeline {
 
         const K_MAX_EXPORT_DEPTH: usize = 4096;
         let mut cap_reached = false;
+        let mut child_path_scratch = Vec::with_capacity(256);
         while let Some(current) = queue.pop_front() {
             if cap_reached {
                 break;
@@ -2196,18 +2545,23 @@ impl IndexPipeline {
                     continue;
                 }
 
-                let mut child_path = Vec::new();
-                if let Some(ref setting) = volume_setting_opt {
-                    child_path.reserve(current.dir_path.len() + 1 + raw_name.len());
-                    child_path.extend_from_slice(&current.dir_path);
-                    if !child_path.is_empty() && child_path.last().copied() != Some(b'\\' as u16) {
-                        child_path.push(b'\\' as u16);
+                let mut child_has_desc_rules = false;
+                if current.check_rules
+                    && let Some(ref compiled) = compiled_rules_opt
+                {
+                    child_path_scratch.clear();
+                    child_path_scratch.extend_from_slice(&current.dir_path);
+                    if !child_path_scratch.is_empty()
+                        && child_path_scratch.last().copied() != Some(b'\\' as u16)
+                    {
+                        child_path_scratch.push(b'\\' as u16);
                     }
-                    child_path.extend_from_slice(raw_name);
-                    let child_str = String::from_utf16_lossy(&child_path);
-                    if !is_path_included(setting, &child_str) {
+                    child_path_scratch.extend_from_slice(raw_name);
+                    let (included, has_desc) = compiled.eval_path(&child_path_scratch);
+                    if !included {
                         continue;
                     }
+                    child_has_desc_rules = has_desc;
                 }
 
                 let add_bytes = (StorageSnapshotNodeWire::WIRE_SIZE as u64)
@@ -2262,7 +2616,12 @@ impl IndexPipeline {
                         queue.push_back(BfsDir {
                             frn: child.frn,
                             node_idx: child_node_idx,
-                            dir_path: child_path,
+                            dir_path: if child_has_desc_rules {
+                                child_path_scratch.clone()
+                            } else {
+                                Vec::new()
+                            },
+                            check_rules: child_has_desc_rules,
                             depth: current.depth + 1,
                         });
                     } else {
@@ -4452,6 +4811,7 @@ fn degrade_volume_cold_locked(
     !(recon_active || has_rules)
 }
 
+#[cfg(test)]
 fn is_entry_included_with(
     projection: &Projection,
     setting: Option<&VolumeSetting>,
@@ -5244,5 +5604,96 @@ mod tests {
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_file(PathBuf::from(format!("{}-wal", db_path.display())));
         let _ = std::fs::remove_file(PathBuf::from(format!("{}-shm", db_path.display())));
+    }
+
+    #[test]
+    fn compiled_volume_rules_matches_reference_for_nested_rules_orphans_and_renames() {
+        let mut proj = Projection::new();
+        let vol_id = VolumeRowId(1);
+        let make = |frn: u64, parent: u64, name: &str, is_dir: bool| EntryRecord {
+            id: FileId::from_ntfs(frn),
+            parent_id: FileId::from_ntfs(parent),
+            name: name.encode_utf16().collect(),
+            attributes: if is_dir {
+                K_FILE_ATTRIBUTE_DIRECTORY
+            } else {
+                0x20
+            },
+            ..Default::default()
+        };
+
+        // Insert child before parent first (orphan) to verify no premature caching.
+        proj.upsert(vol_id, &make(100, 50, "orphan_file.txt", false));
+        let setting = VolumeSetting {
+            key: r"C:\".to_owned(),
+            enabled: true,
+            rules: vec![
+                ff_protocol::settings::DirectoryRule {
+                    path: r"C:\Build".to_owned(),
+                    include: false,
+                },
+                ff_protocol::settings::DirectoryRule {
+                    path: r"C:\Build\Keep\".to_owned(),
+                    include: true,
+                },
+                ff_protocol::settings::DirectoryRule {
+                    path: r"C:\Build\Keep\Tmp".to_owned(),
+                    include: false,
+                },
+                ff_protocol::settings::DirectoryRule {
+                    path: r"C:\$Recycle.Bin".to_owned(),
+                    include: false,
+                },
+            ],
+        };
+        let mut compiled = CompiledVolumeRules::from_setting(&setting);
+        let mut scratch = Vec::new();
+        assert_eq!(
+            compiled.is_entry_included(&proj, vol_id, FileId::from_ntfs(100), &mut scratch),
+            is_entry_included_with(&proj, Some(&setting), vol_id, FileId::from_ntfs(100)),
+        );
+        assert!(compiled.dir_cache.is_empty());
+
+        // Populate full rooted hierarchy including nested re-include/re-exclude and Unicode names.
+        for rec in [
+            make(5, 5, "C:", true),
+            make(10, 5, "Build", true),
+            make(11, 10, "obj.o", false),
+            make(12, 10, "Keep", true),
+            make(13, 12, "artifact.exe", false),
+            make(14, 12, "Tmp", true),
+            make(15, 14, "junk.bin", false),
+            make(20, 5, "Builder", true),
+            make(21, 20, "tool.exe", false),
+            make(30, 5, "$Recycle.Bin", true),
+            make(31, 30, "sub", true),
+            make(32, 31, "deleted.dat", false),
+            make(40, 5, "Caf\u{00E9}", true),
+            make(41, 40, "menu.txt", false),
+            make(50, 30, "now_rooted_under_recycle", true),
+        ] {
+            proj.upsert(vol_id, &rec);
+        }
+
+        // Check every entry twice (cold miss + warm cache hit) against reference implementation.
+        let all_frns = [5, 10, 11, 12, 13, 14, 15, 20, 21, 30, 31, 32, 40, 41, 50, 100];
+        for _pass in 0..2 {
+            for &frn in &all_frns {
+                let expected =
+                    is_entry_included_with(&proj, Some(&setting), vol_id, FileId::from_ntfs(frn));
+                let actual = compiled.is_entry_included(
+                    &proj,
+                    vol_id,
+                    FileId::from_ntfs(frn),
+                    &mut scratch,
+                );
+                assert_eq!(actual, expected, "mismatch for FRN {frn}");
+            }
+        }
+        // Orphan 100 is now rooted under $Recycle.Bin -> excluded!
+        assert!(!compiled.is_entry_included(&proj, vol_id, FileId::from_ntfs(100), &mut scratch));
+        assert!(compiled.is_entry_included(&proj, vol_id, FileId::from_ntfs(13), &mut scratch));
+        assert!(!compiled.is_entry_included(&proj, vol_id, FileId::from_ntfs(15), &mut scratch));
+        assert!(compiled.is_entry_included(&proj, vol_id, FileId::from_ntfs(21), &mut scratch));
     }
 }

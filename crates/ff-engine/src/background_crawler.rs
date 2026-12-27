@@ -4,9 +4,10 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
+use std::mem::offset_of;
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -18,8 +19,8 @@ use windows_sys::Win32::Foundation::{FILETIME, INVALID_HANDLE_VALUE, MAX_PATH};
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL,
-    FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FileIdBothDirectoryInfo, GetDriveTypeW, GetFileInformationByHandle,
+    FILE_ID_EXTD_DIR_INFO, FILE_LIST_DIRECTORY, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FileIdExtdDirectoryInfo, GetDriveTypeW, GetFileInformationByHandle,
     GetFileInformationByHandleEx, GetLogicalDrives, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Environment::GetEnvironmentVariableW;
@@ -36,7 +37,7 @@ const DRIVE_FIXED: u32 = 3;
 const K_SHALLOW_PASS_MAX_DEPTH: usize = 3;
 const K_SHALLOW_PASS_MAX_DIRS: usize = 4096;
 const K_MAX_PARALLEL_DRIVES: usize = 2;
-const K_BATCH_RECORD_LIMIT: usize = 1024;
+const K_BATCH_RECORD_LIMIT: usize = 4096;
 const K_DIR_INFO_BUFFER_BYTES: usize = 64 * 1024;
 const K_PUBLISH_CADENCE: Duration = Duration::from_millis(1500);
 const K_PAUSE_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -44,11 +45,24 @@ const K_COMPLETED_DRIVE_REFRESH_INTERVAL: Duration = Duration::from_secs(30 * 60
 const K_SYNTHETIC_PARENT_BASE: u64 = 0x4000_0000_0000_0000;
 const K_NTFS_DEFAULT_ROOT_FRN: u64 = 5;
 
+#[repr(C, align(8))]
+struct AlignedDirBuffer {
+    bytes: [u8; K_DIR_INFO_BUFFER_BYTES],
+}
+
+fn drive_letter_bit(drive_letter: u16) -> u32 {
+    let upper = ascii_upper_u16(drive_letter);
+    if (b'A' as u16..=b'Z' as u16).contains(&upper) {
+        1u32 << (upper - b'A' as u16)
+    } else {
+        0
+    }
+}
+
 pub type SnapshotPublishCallback = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Default)]
 struct CrawlerState {
-    running: bool,
     paused_drives: HashSet<u16>,
     settings_generation: u64,
     completed_drives: HashMap<u16, Instant>,
@@ -62,13 +76,16 @@ struct DriveWork {
     setting: VolumeSetting,
 }
 
-/// Unprivileged `FileIdBothDirectoryInfo` background volume crawler.
+/// Unprivileged `FileIdExtdDirectoryInfo` background volume crawler.
 pub struct BackgroundVolumeCrawler {
     pipeline: Arc<IndexPipeline>,
     volume_manager: Arc<VolumeSessionManager>,
     on_publish: Mutex<Option<SnapshotPublishCallback>>,
     state: Mutex<CrawlerState>,
     wake_cv: Condvar,
+    running_atomic: AtomicBool,
+    settings_generation_atomic: AtomicU64,
+    paused_drives_mask: AtomicU32,
     stopping: AtomicBool,
     worker_thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -88,6 +105,9 @@ impl BackgroundVolumeCrawler {
             on_publish: Mutex::new(None),
             state: Mutex::new(CrawlerState::default()),
             wake_cv: Condvar::new(),
+            running_atomic: AtomicBool::new(false),
+            settings_generation_atomic: AtomicU64::new(0),
+            paused_drives_mask: AtomicU32::new(0),
             stopping: AtomicBool::new(false),
             worker_thread: Mutex::new(None),
         }
@@ -100,11 +120,11 @@ impl BackgroundVolumeCrawler {
     pub fn start(self: &Arc<Self>) {
         {
             let mut guard = self.state.lock();
-            if guard.running {
+            if self.running_atomic.load(Ordering::Acquire) {
                 return;
             }
-            guard.running = true;
             guard.last_publish = Some(Instant::now());
+            self.running_atomic.store(true, Ordering::Release);
         }
         self.stopping.store(false, Ordering::Release);
 
@@ -119,11 +139,10 @@ impl BackgroundVolumeCrawler {
     pub fn stop(&self) {
         self.stopping.store(true, Ordering::Release);
         {
-            let mut guard = self.state.lock();
-            if !guard.running {
+            let _guard = self.state.lock();
+            if !self.running_atomic.swap(false, Ordering::AcqRel) {
                 return;
             }
-            guard.running = false;
             self.wake_cv.notify_all();
         }
         if let Some(handle) = self.worker_thread.lock().take() {
@@ -136,34 +155,50 @@ impl BackgroundVolumeCrawler {
             let mut guard = self.state.lock();
             guard.settings_generation = guard.settings_generation.wrapping_add(1);
             guard.completed_drives.clear();
+            self.settings_generation_atomic
+                .store(guard.settings_generation, Ordering::Release);
         }
         self.wake_cv.notify_all();
     }
 
     pub fn set_volume_paused(&self, drive_letter: u16, paused: bool) {
         let upper = ascii_upper_u16(drive_letter);
+        let bit = drive_letter_bit(upper);
         {
             let mut guard = self.state.lock();
             if paused {
                 guard.paused_drives.insert(upper);
+                if bit != 0 {
+                    self.paused_drives_mask.fetch_or(bit, Ordering::Release);
+                }
             } else {
                 guard.paused_drives.remove(&upper);
+                if bit != 0 {
+                    self.paused_drives_mask.fetch_and(!bit, Ordering::Release);
+                }
             }
         }
         self.wake_cv.notify_all();
     }
 
+    #[inline]
     fn should_yield(&self, drive_letter: u16, start_settings_gen: u64) -> bool {
-        if self.stopping.load(Ordering::Acquire) {
+        if self.stopping.load(Ordering::Acquire) || !self.running_atomic.load(Ordering::Acquire) {
             return true;
         }
         if self.volume_manager.is_paused() || self.volume_manager.is_privileged_active() {
             return true;
         }
-        let guard = self.state.lock();
-        !guard.running
-            || guard.settings_generation != start_settings_gen
-            || (drive_letter != 0 && guard.paused_drives.contains(&ascii_upper_u16(drive_letter)))
+        if self.settings_generation_atomic.load(Ordering::Acquire) != start_settings_gen {
+            return true;
+        }
+        if drive_letter != 0 {
+            let bit = drive_letter_bit(drive_letter);
+            if bit != 0 && (self.paused_drives_mask.load(Ordering::Acquire) & bit) != 0 {
+                return true;
+            }
+        }
+        false
     }
 
     fn coordinator_loop(self: &Arc<Self>) {
@@ -172,35 +207,68 @@ impl BackgroundVolumeCrawler {
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         }
 
+        let mut cached_settings: Option<(u64, Vec<VolumeSetting>)> = None;
+        let mut last_idle_signature: Option<(u64, u32, u32)> = None;
+
         while !self.stopping.load(Ordering::Acquire) {
-            let settings_gen = {
-                let guard = self.state.lock();
-                if !guard.running {
-                    break;
-                }
-                guard.settings_generation
-            };
+            let settings_gen = self.settings_generation_atomic.load(Ordering::Acquire);
+            if !self.running_atomic.load(Ordering::Acquire) {
+                break;
+            }
 
             if self.should_yield(0, settings_gen) {
                 let mut guard = self.state.lock();
-                if !guard.running {
+                if !self.running_atomic.load(Ordering::Acquire) {
                     break;
                 }
                 let _ = self.wake_cv.wait_for(&mut guard, K_PAUSE_POLL_INTERVAL);
                 continue;
             }
 
-            let loaded = load_settings(false);
-            let drives = self.discover_eligible_drives(&loaded.indexing);
+            // SAFETY: `GetLogicalDrives` takes no pointers and returns a 26-bit drive mask.
+            let current_drive_mask = unsafe { GetLogicalDrives() };
+            let current_paused_mask = self.paused_drives_mask.load(Ordering::Acquire);
+            let idle_sig = (settings_gen, current_drive_mask, current_paused_mask);
+            if last_idle_signature == Some(idle_sig) {
+                let now = Instant::now();
+                let any_refresh_due = self
+                    .state
+                    .lock()
+                    .completed_drives
+                    .values()
+                    .any(|done_at| now.duration_since(*done_at) >= K_COMPLETED_DRIVE_REFRESH_INTERVAL);
+                if !any_refresh_due {
+                    let mut guard = self.state.lock();
+                    if !self.running_atomic.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let _ = self.wake_cv.wait_for(&mut guard, K_PAUSE_POLL_INTERVAL);
+                    continue;
+                }
+            }
+
+            let indexing_settings: &[VolumeSetting] = match &cached_settings {
+                Some((gen_id, list)) if *gen_id == settings_gen => list.as_slice(),
+                _ => {
+                    let loaded = load_settings(false);
+                    cached_settings = Some((settings_gen, loaded.indexing));
+                    cached_settings
+                        .as_ref()
+                        .map_or(&[][..], |(_, list)| list.as_slice())
+                }
+            };
+            let drives = self.discover_eligible_drives(indexing_settings);
 
             if drives.is_empty() {
+                last_idle_signature = Some(idle_sig);
                 let mut guard = self.state.lock();
-                if !guard.running {
+                if !self.running_atomic.load(Ordering::Acquire) {
                     break;
                 }
                 let _ = self.wake_cv.wait_for(&mut guard, K_PAUSE_POLL_INTERVAL);
                 continue;
             }
+            last_idle_signature = None;
 
             // Track Phase 1 shallow-visited FRNs (to skip redundant file upserts in Phase 2)
             // separately from Phase 2 deep-visited FRNs (cycle/re-visit guard) so Phase 2
@@ -348,7 +416,7 @@ impl BackgroundVolumeCrawler {
             }
 
             let mut guard = self.state.lock();
-            if !guard.running {
+            if !self.running_atomic.load(Ordering::Acquire) {
                 break;
             }
             let _ = self.wake_cv.wait_for(&mut guard, K_PAUSE_POLL_INTERVAL);
@@ -435,7 +503,11 @@ impl BackgroundVolumeCrawler {
         let mut visited_dirs = 0usize;
         let mut batch = Vec::with_capacity(K_BATCH_RECORD_LIMIT);
         let mut synthetic_id_counter = 1u64;
-        let mut dir_buffer = vec![0u8; K_DIR_INFO_BUFFER_BYTES];
+        let mut dir_buffer = Box::new(AlignedDirBuffer {
+            bytes: [0u8; K_DIR_INFO_BUFFER_BYTES],
+        });
+        let min_record_bytes = offset_of!(FILE_ID_EXTD_DIR_INFO, FileName);
+        let record_align = align_of::<FILE_ID_EXTD_DIR_INFO>();
 
         while let Some((dir_path, depth, parent_ref)) = queue.pop_front() {
             if self.should_yield(work.drive_letter, settings_gen) {
@@ -449,9 +521,11 @@ impl BackgroundVolumeCrawler {
             if visited_dirs >= max_dirs {
                 break;
             }
-            let dir_utf8 = wide_to_string(&dir_path);
-            if !is_path_included(&work.setting, &dir_utf8) {
-                continue;
+            if !work.setting.rules.is_empty() || !work.setting.enabled {
+                let dir_utf8 = wide_to_string(&dir_path);
+                if !is_path_included(&work.setting, &dir_utf8) {
+                    continue;
+                }
             }
 
             let mut ext_path = extended_api_path_u16(&dir_path);
@@ -476,7 +550,11 @@ impl BackgroundVolumeCrawler {
                 continue;
             };
 
-            let dir_frn = query_handle_file_id_u64(dir_handle.as_raw()).unwrap_or(parent_ref);
+            let dir_frn = if parent_ref != 0 && (parent_ref & K_SYNTHETIC_PARENT_BASE) == 0 {
+                parent_ref
+            } else {
+                query_handle_file_id_u64(dir_handle.as_raw()).unwrap_or(parent_ref)
+            };
             let skip_duplicate_files = if is_deep_phase {
                 let mut dmap = deep_visited.lock();
                 if !dmap.entry(work.volume_row_id).or_default().insert(dir_frn) {
@@ -504,13 +582,13 @@ impl BackgroundVolumeCrawler {
                     return false;
                 }
 
-                // SAFETY: `dir_buffer` is valid writable memory of `dir_buffer.len()` bytes.
+                // SAFETY: `dir_buffer.bytes` is 8-byte aligned writable memory of `K_DIR_INFO_BUFFER_BYTES`.
                 let ok = unsafe {
                     GetFileInformationByHandleEx(
                         dir_handle.as_raw(),
-                        FileIdBothDirectoryInfo,
-                        dir_buffer.as_mut_ptr().cast::<c_void>(),
-                        dir_buffer.len() as u32,
+                        FileIdExtdDirectoryInfo,
+                        dir_buffer.bytes.as_mut_ptr().cast::<c_void>(),
+                        K_DIR_INFO_BUFFER_BYTES as u32,
                     )
                 };
                 if ok == 0 {
@@ -519,34 +597,68 @@ impl BackgroundVolumeCrawler {
 
                 let mut offset = 0usize;
                 loop {
-                    if offset + size_of::<FILE_ID_BOTH_DIR_INFO>() > dir_buffer.len() {
+                    if offset > K_DIR_INFO_BUFFER_BYTES
+                        || K_DIR_INFO_BUFFER_BYTES - offset < min_record_bytes
+                    {
                         break;
                     }
-                    // SAFETY: `dir_buffer.as_ptr().add(offset)` is within `dir_buffer` and
-                    // read unaligned to avoid alignment assumptions inside packed Win32 buffers.
-                    let info: FILE_ID_BOTH_DIR_INFO = unsafe {
-                        ptr::read_unaligned(
-                            dir_buffer
-                                .as_ptr()
-                                .add(offset)
-                                .cast::<FILE_ID_BOTH_DIR_INFO>(),
-                        )
+                    // SAFETY: `offset` is bounded within `dir_buffer.bytes` and aligned to `record_align`.
+                    let info = unsafe {
+                        &*(dir_buffer
+                            .bytes
+                            .as_ptr()
+                            .add(offset)
+                            .cast::<FILE_ID_EXTD_DIR_INFO>())
                     };
-                    let name_bytes = info.FileNameLength as usize;
-                    let name_offset = offset + offset_of_file_id_both_dir_name();
-                    if name_bytes > 0 && name_offset + name_bytes <= dir_buffer.len() {
-                        let name_u16_len = name_bytes / 2;
-                        let mut name_u16 = Vec::with_capacity(name_u16_len);
-                        for i in 0..name_u16_len {
-                            let lo = dir_buffer[name_offset + i * 2];
-                            let hi = dir_buffer[name_offset + i * 2 + 1];
-                            name_u16.push(u16::from_le_bytes([lo, hi]));
+                    let remaining_bytes = K_DIR_INFO_BUFFER_BYTES - offset;
+                    let next_offset = info.NextEntryOffset as usize;
+                    let record_limit = if next_offset != 0 {
+                        if next_offset < min_record_bytes
+                            || !next_offset.is_multiple_of(record_align)
+                            || next_offset > remaining_bytes
+                        {
+                            break;
                         }
+                        next_offset
+                    } else {
+                        remaining_bytes
+                    };
 
-                        if !is_dot_or_dotdot(&name_u16) {
-                            let raw_id = info.FileId as u64;
-                            let file_ref = if raw_id != 0 {
-                                raw_id
+                    let name_bytes = info.FileNameLength as usize;
+                    if name_bytes > 0
+                        && name_bytes.is_multiple_of(2)
+                        && name_bytes <= record_limit - min_record_bytes
+                    {
+                        let name_u16_len = name_bytes / 2;
+                        // SAFETY: `info.FileName` has `name_u16_len` UTF-16 code units inside `record_limit`.
+                        let name_slice = unsafe {
+                            std::slice::from_raw_parts(info.FileName.as_ptr(), name_u16_len)
+                        };
+
+                        if !is_dot_or_dotdot(name_slice) {
+                            let id_bytes = info.FileId.Identifier;
+                            let id_low = u64::from_le_bytes([
+                                id_bytes[0],
+                                id_bytes[1],
+                                id_bytes[2],
+                                id_bytes[3],
+                                id_bytes[4],
+                                id_bytes[5],
+                                id_bytes[6],
+                                id_bytes[7],
+                            ]);
+                            let id_high = u64::from_le_bytes([
+                                id_bytes[8],
+                                id_bytes[9],
+                                id_bytes[10],
+                                id_bytes[11],
+                                id_bytes[12],
+                                id_bytes[13],
+                                id_bytes[14],
+                                id_bytes[15],
+                            ]);
+                            let file_ref = if id_low != 0 && id_high == 0 {
+                                id_low
                             } else {
                                 synthetic_id_counter += 1;
                                 K_SYNTHETIC_PARENT_BASE | synthetic_id_counter
@@ -556,7 +668,7 @@ impl BackgroundVolumeCrawler {
                             let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
 
                             if !skip_duplicate_files {
-                                let name_len = u16::try_from(name_u16.len()).unwrap_or(u16::MAX);
+                                let name_len = u16::try_from(name_slice.len()).unwrap_or(u16::MAX);
                                 batch.push(MftRecordV2 {
                                     fixed: MftRecordFixedV2 {
                                         file_reference_number: file_ref,
@@ -586,7 +698,7 @@ impl BackgroundVolumeCrawler {
                                         file_attributes: attrs,
                                         file_name_length_chars: name_len,
                                     },
-                                    file_name: name_u16.clone(),
+                                    file_name: name_slice.to_vec(),
                                 });
                             }
 
@@ -604,12 +716,12 @@ impl BackgroundVolumeCrawler {
                                 };
                                 if !visited_target {
                                     let mut child_path =
-                                        Vec::with_capacity(dir_path.len() + 1 + name_u16.len());
+                                        Vec::with_capacity(dir_path.len() + 1 + name_slice.len());
                                     child_path.extend_from_slice(&dir_path);
                                     if !child_path.ends_with(&[b'\\' as u16]) {
                                         child_path.push(b'\\' as u16);
                                     }
-                                    child_path.extend_from_slice(&name_u16);
+                                    child_path.extend_from_slice(name_slice);
                                     queue.push_back((child_path, depth + 1, file_ref));
                                 }
                             }
@@ -623,10 +735,10 @@ impl BackgroundVolumeCrawler {
                         }
                     }
 
-                    if info.NextEntryOffset == 0 {
+                    if next_offset == 0 {
                         break;
                     }
-                    offset += info.NextEntryOffset as usize;
+                    offset += next_offset;
                 }
             }
         }
@@ -742,10 +854,6 @@ fn query_handle_file_id_u64(handle: windows_sys::Win32::Foundation::HANDLE) -> O
     if id == 0 { None } else { Some(id) }
 }
 
-const fn offset_of_file_id_both_dir_name() -> usize {
-    std::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileName)
-}
-
 fn filetime_to_u64(ft: FILETIME) -> u64 {
     (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime)
 }
@@ -836,7 +944,7 @@ mod tests {
         let conn = Arc::new(PrivilegedConnection::new());
         let vm = Arc::new(VolumeSessionManager::new(conn, Arc::clone(&pipeline)));
         let crawler = BackgroundVolumeCrawler::new(Arc::clone(&pipeline), vm);
-        crawler.state.lock().running = true;
+        crawler.running_atomic.store(true, Ordering::Release);
 
         let work = DriveWork {
             drive_letter: drive,
