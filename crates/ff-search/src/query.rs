@@ -675,7 +675,18 @@ fn parse_size_filter(value: &str) -> Option<FilterValue> {
     }))
 }
 
-const fn eval_size_filter(filter: SizeFilter, value: u64) -> bool {
+/// Parses a `size:` / `ondisk:` filter value into a canonical [`SizeFilter`].
+#[must_use]
+pub fn parse_size_filter_value(value: &str) -> Option<SizeFilter> {
+    match parse_size_filter(value) {
+        Some(FilterValue::Size(f)) => Some(f),
+        _ => None,
+    }
+}
+
+/// Evaluates a parsed [`SizeFilter`] against a byte count.
+#[must_use]
+pub const fn eval_size_filter(filter: SizeFilter, value: u64) -> bool {
     match filter.op {
         SizeOp::Equal => value == filter.first,
         SizeOp::Greater => value > filter.first,
@@ -967,7 +978,18 @@ fn parse_date_filter(value: &str) -> Option<FilterValue> {
     }))
 }
 
-const fn eval_date_filter(filter: DateFilter, timestamp: u64) -> bool {
+/// Parses a `modified:` / `dm:` / `date:` / `created:` filter value into a canonical [`DateFilter`].
+#[must_use]
+pub fn parse_date_filter_value(value: &str) -> Option<DateFilter> {
+    match parse_date_filter(value) {
+        Some(FilterValue::Date(f)) => Some(f),
+        _ => None,
+    }
+}
+
+/// Evaluates a parsed [`DateFilter`] against a UTC Windows `FILETIME` timestamp.
+#[must_use]
+pub const fn eval_date_filter(filter: DateFilter, timestamp: u64) -> bool {
     match filter.op {
         DateOp::GreaterThan => timestamp > filter.first,
         DateOp::LessThan => timestamp < filter.first,
@@ -975,7 +997,9 @@ const fn eval_date_filter(filter: DateFilter, timestamp: u64) -> bool {
     }
 }
 
-fn split_extensions(raw: &str) -> Vec<String> {
+/// Splits a `ext:` value (e.g. `rs;toml`, `*.png,*.jpg`) into cleaned extension strings.
+#[must_use]
+pub fn split_extensions(raw: &str) -> Vec<String> {
     let mut exts = Vec::new();
     for part in raw.split([';', ',']) {
         let mut s = part.trim();
@@ -1078,6 +1102,23 @@ fn record_glob_name_term(query: &mut Query, pattern: &str, negated: bool, has_or
     }
     if query.primary_term.is_empty() && !best_primary.is_empty() {
         query.primary_term = best_primary.to_string();
+    }
+}
+
+/// Normalizes a `kind:` alias (`doc`, `pic`, `zip`, `exe`, `dir`, etc.) to its canonical name.
+#[must_use]
+pub fn normalize_kind_name(raw: &str) -> Option<&'static str> {
+    match raw.to_ascii_lowercase().as_str() {
+        "doc" | "document" => Some("document"),
+        "pic" | "image" => Some("image"),
+        "video" => Some("video"),
+        "audio" => Some("audio"),
+        "zip" | "archive" => Some("archive"),
+        "code" => Some("code"),
+        "exe" | "executable" => Some("executable"),
+        "dir" | "folder" => Some("folder"),
+        "file" => Some("file"),
+        _ => None,
     }
 }
 
@@ -1234,6 +1275,125 @@ const EXE_EXTS_U16: &[&[u16]] = &[
     u16_ext_lit!("com"),
     u16_ext_lit!("ps1"),
 ];
+
+/// Returns the canonical lowercase ASCII extensions for a normalized `kind:` category
+/// (`"image"`, `"document"`, `"video"`, `"audio"`, `"archive"`, `"code"`, `"executable"`).
+#[must_use]
+pub fn kind_extensions_for(canonical_kind: &str) -> Option<&'static [&'static str]> {
+    match canonical_kind {
+        "image" => Some(IMAGE_EXTS),
+        "document" => Some(DOC_EXTS),
+        "video" => Some(VIDEO_EXTS),
+        "audio" => Some(AUDIO_EXTS),
+        "archive" => Some(ARCHIVE_EXTS),
+        "code" => Some(CODE_EXTS),
+        "executable" => Some(EXE_EXTS),
+        _ => None,
+    }
+}
+
+/// Compiled case-insensitive regex matcher that evaluates UTF-8 byte slices directly
+/// without UTF-16 decoding or per-record `String` allocation.
+///
+/// For pure-ASCII regex patterns without Unicode property/escape syntax, uses a fast
+/// ASCII-only `regex::bytes::Regex` (`unicode(false)`) on ASCII filenames and lazily
+/// compiles the full Unicode matcher only if a non-ASCII filename is encountered.
+#[derive(Clone, Debug)]
+pub struct CompiledRegexFilter {
+    pattern: String,
+    ascii_fast: Option<regex::bytes::Regex>,
+    unicode_re: Arc<OnceLock<Option<regex::bytes::Regex>>>,
+}
+
+impl CompiledRegexFilter {
+    /// Compiles a `regex:` filter pattern using the exact same bounds and case-insensitive
+    /// semantics as [`FilterRegistry::with_defaults`].
+    #[must_use]
+    pub fn compile(pattern: &str) -> Option<Self> {
+        if pattern.is_empty() || pattern.encode_utf16().count() > 256 {
+            return None;
+        }
+        let pure_ascii_pattern = pattern.is_ascii()
+            && !pattern.contains("\\x")
+            && !pattern.contains("\\u")
+            && !pattern.contains("\\p")
+            && !pattern.contains("\\P")
+            && !pattern.contains("(?");
+
+        if pure_ascii_pattern {
+            let ascii_re = regex::bytes::RegexBuilder::new(pattern)
+                .case_insensitive(true)
+                .unicode(false)
+                .build()
+                .ok()?;
+            return Some(Self {
+                pattern: pattern.to_owned(),
+                ascii_fast: Some(ascii_re),
+                unicode_re: Arc::new(OnceLock::new()),
+            });
+        }
+
+        RegexBuilder::new(pattern)
+            .case_insensitive(true)
+            .build()
+            .ok()?;
+        let bytes_re = regex::bytes::RegexBuilder::new(pattern)
+            .case_insensitive(true)
+            .build()
+            .ok()?;
+        let cell = OnceLock::new();
+        let _ = cell.set(Some(bytes_re));
+        Some(Self {
+            pattern: pattern.to_owned(),
+            ascii_fast: None,
+            unicode_re: Arc::new(cell),
+        })
+    }
+
+    /// Creates a thread-private matcher instance with its own internal regex cache pool so
+    /// parallel search workers never contend on shared `regex` pool atomics/locks.
+    #[must_use]
+    pub fn clone_for_worker(&self) -> Self {
+        if self.ascii_fast.is_some() {
+            let ascii_re = regex::bytes::RegexBuilder::new(&self.pattern)
+                .case_insensitive(true)
+                .unicode(false)
+                .build()
+                .ok();
+            return Self {
+                pattern: self.pattern.clone(),
+                ascii_fast: ascii_re,
+                unicode_re: Arc::new(OnceLock::new()),
+            };
+        }
+        let unicode_re = regex::bytes::RegexBuilder::new(&self.pattern)
+            .case_insensitive(true)
+            .build()
+            .ok();
+        let cell = OnceLock::new();
+        let _ = cell.set(unicode_re);
+        Self {
+            pattern: self.pattern.clone(),
+            ascii_fast: None,
+            unicode_re: Arc::new(cell),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_match_bytes(&self, utf8_bytes: &[u8], name_is_ascii: bool) -> bool {
+        if name_is_ascii && let Some(ref re) = self.ascii_fast {
+            return re.is_match(utf8_bytes);
+        }
+        let re = self.unicode_re.get_or_init(|| {
+            regex::bytes::RegexBuilder::new(&self.pattern)
+                .case_insensitive(true)
+                .build()
+                .ok()
+        });
+        re.as_ref().is_some_and(|r| r.is_match(utf8_bytes))
+    }
+}
 
 fn kind_extensions(kind: &str) -> &'static [&'static str] {
     match kind {

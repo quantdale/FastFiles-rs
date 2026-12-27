@@ -1667,16 +1667,32 @@ fn finalize_compact_index(
     }
 
     let mut ordered_records: Vec<CompactRecord> = Vec::with_capacity(n);
+    let mut ordered_names_utf8: Vec<u8> = Vec::with_capacity(names_utf8.len());
+    let mut ordered_names_folded: Vec<u8> = Vec::with_capacity(names_folded.len());
     for &old_idx in &new_to_old {
         let mut rec = records[old_idx as usize];
         if rec.parent_idx != u32::MAX && (rec.parent_idx as usize) < n {
             rec.parent_idx = old_to_new[rec.parent_idx as usize];
         }
+        let old_off = rec.name_offset as usize;
+        let len = rec.name_len as usize;
+        if len > 0 && old_off + len <= names_utf8.len() && old_off + len <= names_folded.len() {
+            rec.name_offset = ordered_names_utf8.len() as u32;
+            ordered_names_utf8.extend_from_slice(&names_utf8[old_off..old_off + len]);
+            ordered_names_folded.extend_from_slice(&names_folded[old_off..old_off + len]);
+        } else {
+            rec.name_offset = 0;
+            rec.name_len = 0;
+        }
         ordered_records.push(rec);
     }
     drop(records);
+    drop(names_utf8);
+    drop(names_folded);
     drop(old_to_new);
     drop(new_to_old);
+    let names_utf8 = ordered_names_utf8;
+    let names_folded = ordered_names_folded;
 
     // 4. Build final CSR children index on the DFS-ordered records.
     let mut child_counts = vec![0u32; n];
