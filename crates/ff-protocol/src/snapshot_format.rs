@@ -247,47 +247,54 @@ const ENTRY_FIXED_BYTES: usize = 78;
 /// Fixed byte count per directory header (after path): `4 (status) + 5*8 (ids) + 4 (entry_count) = 48`.
 const DIR_FIXED_BYTES: usize = 48;
 
+#[inline]
 fn add_wide_bytes(current: usize, len_units: usize) -> Option<usize> {
     let _ = u32::try_from(len_units).ok()?;
     let byte_len = len_units.checked_mul(2)?;
     current.checked_add(4)?.checked_add(byte_len)
 }
 
-fn serialized_size_iter<'a, I>(count: usize, iter: I) -> usize
+#[inline]
+fn write_u16_le_slice(dst: &mut [u8], units: &[u16]) {
+    debug_assert_eq!(dst.len(), units.len() * 2);
+    for (chunk, &u) in dst.as_chunks_mut::<2>().0.iter_mut().zip(units) {
+        *chunk = u.to_le_bytes();
+    }
+}
+
+fn serialized_pooled_iter_size<'a, I>(count: usize, iter: I) -> usize
 where
-    I: Iterator<
-        Item = (
-            &'a [u16],
-            DirectoryEnumerationStatus,
-            usize,
-            Box<dyn Iterator<Item = usize> + 'a>,
-        ),
-    >,
+    I: Iterator<Item = (&'a [u16], &'a PooledSnapshotDirectory)>,
 {
     if u32::try_from(count).is_err() {
         return 0;
     }
     let mut total = 4usize;
-    for (path, _status, entry_count, entry_name_lens) in iter {
+    for (path, dir) in iter {
         let Some(next) = add_wide_bytes(total, path.len()) else {
             return 0;
         };
         let Some(next) = next.checked_add(DIR_FIXED_BYTES) else {
             return 0;
         };
-        if u32::try_from(entry_count).is_err() {
+        if u32::try_from(dir.entries.len()).is_err() {
             return 0;
         }
+        let Some(entries_fixed) = dir.entries.len().checked_mul(ENTRY_FIXED_BYTES + 4) else {
+            return 0;
+        };
+        let Some(next) = next.checked_add(entries_fixed) else {
+            return 0;
+        };
+        let name_units: u64 = dir.entries.iter().map(|e| u64::from(e.name_len)).sum();
+        let Some(name_bytes) = usize::try_from(name_units).ok().and_then(|n| n.checked_mul(2))
+        else {
+            return 0;
+        };
+        let Some(next) = next.checked_add(name_bytes) else {
+            return 0;
+        };
         total = next;
-        for name_len in entry_name_lens {
-            let Some(next) = total.checked_add(ENTRY_FIXED_BYTES) else {
-                return 0;
-            };
-            let Some(next) = add_wide_bytes(next, name_len) else {
-                return 0;
-            };
-            total = next;
-        }
     }
     total
 }
@@ -298,42 +305,119 @@ struct SliceWriter<'a> {
 }
 
 impl<'a> SliceWriter<'a> {
-    fn write_bytes(&mut self, src: &[u8]) -> bool {
-        let Some(end) = self.offset.checked_add(src.len()) else {
+    #[inline]
+    fn write_u32(&mut self, val: u32) -> bool {
+        let Some(end) = self.offset.checked_add(4) else {
             return false;
         };
         let Some(target) = self.dst.get_mut(self.offset..end) else {
             return false;
         };
-        target.copy_from_slice(src);
+        target.copy_from_slice(&val.to_le_bytes());
         self.offset = end;
         true
     }
 
-    fn write_u8(&mut self, val: u8) -> bool {
-        self.write_bytes(&[val])
-    }
-
-    fn write_u32(&mut self, val: u32) -> bool {
-        self.write_bytes(&val.to_le_bytes())
-    }
-
-    fn write_u64(&mut self, val: u64) -> bool {
-        self.write_bytes(&val.to_le_bytes())
-    }
-
-    fn write_wide(&mut self, units: &[u16]) -> bool {
-        let Ok(len) = u32::try_from(units.len()) else {
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn write_dir_header(
+        &mut self,
+        path: &[u16],
+        status: DirectoryEnumerationStatus,
+        volume_row_id: i64,
+        directory_id_low: u64,
+        directory_id_high: u64,
+        parent_id_low: u64,
+        parent_id_high: u64,
+        entry_count: u32,
+    ) -> bool {
+        let Ok(path_len) = u32::try_from(path.len()) else {
             return false;
         };
-        if !self.write_u32(len) {
+        let Some(path_bytes) = path.len().checked_mul(2) else {
             return false;
-        }
-        for &u in units {
-            if !self.write_bytes(&u.to_le_bytes()) {
-                return false;
-            }
-        }
+        };
+        let Some(total) = 4usize
+            .checked_add(path_bytes)
+            .and_then(|n| n.checked_add(DIR_FIXED_BYTES))
+        else {
+            return false;
+        };
+        let Some(end) = self.offset.checked_add(total) else {
+            return false;
+        };
+        let Some(buf) = self.dst.get_mut(self.offset..end) else {
+            return false;
+        };
+        buf[0..4].copy_from_slice(&path_len.to_le_bytes());
+        let tail_off = 4 + path_bytes;
+        write_u16_le_slice(&mut buf[4..tail_off], path);
+        let tail = &mut buf[tail_off..];
+        tail[0..4].copy_from_slice(&(status as u32).to_le_bytes());
+        tail[4..12].copy_from_slice(&(volume_row_id as u64).to_le_bytes());
+        tail[12..20].copy_from_slice(&directory_id_low.to_le_bytes());
+        tail[20..28].copy_from_slice(&directory_id_high.to_le_bytes());
+        tail[28..36].copy_from_slice(&parent_id_low.to_le_bytes());
+        tail[36..44].copy_from_slice(&parent_id_high.to_le_bytes());
+        tail[44..48].copy_from_slice(&entry_count.to_le_bytes());
+        self.offset = end;
+        true
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn write_entry(
+        &mut self,
+        is_directory: bool,
+        size_bytes: u64,
+        allocated_size_bytes: u64,
+        allocated_size_known: bool,
+        attributes: u32,
+        creation_time: u64,
+        last_modified_time: u64,
+        volume_row_id: i64,
+        file_id_low: u64,
+        file_id_high: u64,
+        parent_id_low: u64,
+        parent_id_high: u64,
+        name: &[u16],
+    ) -> bool {
+        let Ok(name_len) = u32::try_from(name.len()) else {
+            return false;
+        };
+        let Some(name_bytes) = name.len().checked_mul(2) else {
+            return false;
+        };
+        let Some(total) = (ENTRY_FIXED_BYTES + 4).checked_add(name_bytes) else {
+            return false;
+        };
+        let Some(end) = self.offset.checked_add(total) else {
+            return false;
+        };
+        let Some(buf) = self.dst.get_mut(self.offset..end) else {
+            return false;
+        };
+        let alloc_bytes = if allocated_size_known {
+            allocated_size_bytes
+        } else {
+            0
+        };
+        let (fixed, name_dst) = buf.split_at_mut(ENTRY_FIXED_BYTES + 4);
+        fixed[0] = u8::from(is_directory);
+        fixed[1..9].copy_from_slice(&size_bytes.to_le_bytes());
+        fixed[9..17].copy_from_slice(&alloc_bytes.to_le_bytes());
+        fixed[17] = u8::from(allocated_size_known);
+        fixed[18..22].copy_from_slice(&attributes.to_le_bytes());
+        fixed[22..30].copy_from_slice(&creation_time.to_le_bytes());
+        fixed[30..38].copy_from_slice(&last_modified_time.to_le_bytes());
+        fixed[38..46].copy_from_slice(&(volume_row_id as u64).to_le_bytes());
+        fixed[46..54].copy_from_slice(&file_id_low.to_le_bytes());
+        fixed[54..62].copy_from_slice(&file_id_high.to_le_bytes());
+        fixed[62..70].copy_from_slice(&parent_id_low.to_le_bytes());
+        fixed[70..78].copy_from_slice(&parent_id_high.to_le_bytes());
+        fixed[78..82].copy_from_slice(&name_len.to_le_bytes());
+        write_u16_le_slice(name_dst, name);
+        self.offset = end;
         true
     }
 }
@@ -342,18 +426,45 @@ impl<'a> SliceWriter<'a> {
 /// Returns `0` on overflow/invalid input; a valid empty snapshot is `4` bytes.
 #[must_use]
 pub fn serialized_snapshot_size(directories: &BTreeMap<Vec<u16>, SnapshotDirectory>) -> usize {
-    serialized_size_iter(
-        directories.len(),
-        directories.iter().map(|(path, dir)| {
-            (
-                path.as_slice(),
-                dir.status,
-                dir.entries.len(),
-                Box::new(dir.entries.iter().map(|e| e.name.len()))
-                    as Box<dyn Iterator<Item = usize> + '_>,
-            )
-        }),
-    )
+    if u32::try_from(directories.len()).is_err() {
+        return 0;
+    }
+    let mut total = 4usize;
+    for (path, dir) in directories {
+        let Some(next) = add_wide_bytes(total, path.len()) else {
+            return 0;
+        };
+        let Some(next) = next.checked_add(DIR_FIXED_BYTES) else {
+            return 0;
+        };
+        if u32::try_from(dir.entries.len()).is_err() {
+            return 0;
+        }
+        let Some(entries_fixed) = dir.entries.len().checked_mul(ENTRY_FIXED_BYTES + 4) else {
+            return 0;
+        };
+        let Some(next) = next.checked_add(entries_fixed) else {
+            return 0;
+        };
+        let mut name_units = 0usize;
+        for e in &dir.entries {
+            if u32::try_from(e.name.len()).is_err() {
+                return 0;
+            }
+            let Some(sum) = name_units.checked_add(e.name.len()) else {
+                return 0;
+            };
+            name_units = sum;
+        }
+        let Some(name_bytes) = name_units.checked_mul(2) else {
+            return 0;
+        };
+        let Some(next) = next.checked_add(name_bytes) else {
+            return 0;
+        };
+        total = next;
+    }
+    total
 }
 
 /// Computes the exact serialized byte size for a pooled directory map.
@@ -361,35 +472,16 @@ pub fn serialized_snapshot_size(directories: &BTreeMap<Vec<u16>, SnapshotDirecto
 pub fn serialized_pooled_snapshot_size(
     directories: &BTreeMap<Vec<u16>, PooledSnapshotDirectory>,
 ) -> usize {
-    serialized_size_iter(
+    serialized_pooled_iter_size(
         directories.len(),
-        directories.iter().map(|(path, dir)| {
-            (
-                path.as_slice(),
-                dir.status,
-                dir.entries.len(),
-                Box::new(dir.entries.iter().map(|e| e.name_len as usize))
-                    as Box<dyn Iterator<Item = usize> + '_>,
-            )
-        }),
+        directories.iter().map(|(path, dir)| (path.as_slice(), dir)),
     )
 }
 
 /// Computes the exact serialized byte size for a pre-ordered slice of `(path, PooledSnapshotDirectory)`.
 #[must_use]
 pub fn serialized_pooled_slice_size(directories: &[(&[u16], &PooledSnapshotDirectory)]) -> usize {
-    serialized_size_iter(
-        directories.len(),
-        directories.iter().map(|(path, dir)| {
-            (
-                *path,
-                dir.status,
-                dir.entries.len(),
-                Box::new(dir.entries.iter().map(|e| e.name_len as usize))
-                    as Box<dyn Iterator<Item = usize> + '_>,
-            )
-        }),
-    )
+    serialized_pooled_iter_size(directories.len(), directories.iter().copied())
 }
 
 /// Two-pass direct serialization into caller-owned storage (owning directories).
@@ -412,37 +504,34 @@ pub fn serialize_snapshot_to(
         let Ok(entry_count) = u32::try_from(dir.entries.len()) else {
             return false;
         };
-        if !w.write_wide(path)
-            || !w.write_u32(dir.status as u32)
-            || !w.write_u64(dir.volume_row_id as u64)
-            || !w.write_u64(dir.directory_id_low)
-            || !w.write_u64(dir.directory_id_high)
-            || !w.write_u64(dir.parent_id_low)
-            || !w.write_u64(dir.parent_id_high)
-            || !w.write_u32(entry_count)
-        {
+        if !w.write_dir_header(
+            path,
+            dir.status,
+            dir.volume_row_id,
+            dir.directory_id_low,
+            dir.directory_id_high,
+            dir.parent_id_low,
+            dir.parent_id_high,
+            entry_count,
+        ) {
             return false;
         }
         for e in &dir.entries {
-            let alloc_bytes = if e.allocated_size_known {
-                e.allocated_size_bytes
-            } else {
-                0
-            };
-            if !w.write_u8(u8::from(e.is_directory))
-                || !w.write_u64(e.size_bytes)
-                || !w.write_u64(alloc_bytes)
-                || !w.write_u8(u8::from(e.allocated_size_known))
-                || !w.write_u32(e.attributes)
-                || !w.write_u64(e.creation_time)
-                || !w.write_u64(e.last_modified_time)
-                || !w.write_u64(e.volume_row_id as u64)
-                || !w.write_u64(e.file_id_low)
-                || !w.write_u64(e.file_id_high)
-                || !w.write_u64(e.parent_id_low)
-                || !w.write_u64(e.parent_id_high)
-                || !w.write_wide(&e.name)
-            {
+            if !w.write_entry(
+                e.is_directory,
+                e.size_bytes,
+                e.allocated_size_bytes,
+                e.allocated_size_known,
+                e.attributes,
+                e.creation_time,
+                e.last_modified_time,
+                e.volume_row_id,
+                e.file_id_low,
+                e.file_id_high,
+                e.parent_id_low,
+                e.parent_id_high,
+                &e.name,
+            ) {
                 return false;
             }
         }
@@ -450,24 +539,15 @@ pub fn serialize_snapshot_to(
     true
 }
 
-/// Two-pass direct serialization into caller-owned storage (pooled directories).
-#[must_use]
-pub fn serialize_pooled_snapshot_to(
-    directories: &BTreeMap<Vec<u16>, PooledSnapshotDirectory>,
+fn serialize_pooled_iter_to<'a, I>(
+    dir_count_usize: usize,
+    directories: I,
     destination: &mut [u8],
-) -> bool {
-    let refs: Vec<(&[u16], &PooledSnapshotDirectory)> =
-        directories.iter().map(|(k, v)| (k.as_slice(), v)).collect();
-    serialize_pooled_slice_to(&refs, destination)
-}
-
-/// Two-pass direct serialization into caller-owned storage from a pre-ordered slice.
-#[must_use]
-pub fn serialize_pooled_slice_to(
-    directories: &[(&[u16], &PooledSnapshotDirectory)],
-    destination: &mut [u8],
-) -> bool {
-    let Ok(dir_count) = u32::try_from(directories.len()) else {
+) -> bool
+where
+    I: Iterator<Item = (&'a [u16], &'a PooledSnapshotDirectory)>,
+{
+    let Ok(dir_count) = u32::try_from(dir_count_usize) else {
         return false;
     };
     let mut w = SliceWriter {
@@ -481,45 +561,68 @@ pub fn serialize_pooled_slice_to(
         let Ok(entry_count) = u32::try_from(dir.entries.len()) else {
             return false;
         };
-        if !w.write_wide(path)
-            || !w.write_u32(dir.status as u32)
-            || !w.write_u64(dir.volume_row_id as u64)
-            || !w.write_u64(dir.directory_id_low)
-            || !w.write_u64(dir.directory_id_high)
-            || !w.write_u64(dir.parent_id_low)
-            || !w.write_u64(dir.parent_id_high)
-            || !w.write_u32(entry_count)
-        {
+        if !w.write_dir_header(
+            path,
+            dir.status,
+            dir.volume_row_id,
+            dir.directory_id_low,
+            dir.directory_id_high,
+            dir.parent_id_low,
+            dir.parent_id_high,
+            entry_count,
+        ) {
             return false;
         }
-        for (idx, e) in dir.entries.iter().enumerate() {
-            let Some(name) = dir.entry_name(idx) else {
+        for e in &dir.entries {
+            let start = e.name_offset as usize;
+            let Some(end) = start.checked_add(e.name_len as usize) else {
                 return false;
             };
-            let alloc_bytes = if e.allocated_size_known {
-                e.allocated_size_bytes
-            } else {
-                0
+            let Some(name) = dir.name_chars.get(start..end) else {
+                return false;
             };
-            if !w.write_u8(u8::from(e.is_directory))
-                || !w.write_u64(e.size_bytes)
-                || !w.write_u64(alloc_bytes)
-                || !w.write_u8(u8::from(e.allocated_size_known))
-                || !w.write_u32(e.attributes)
-                || !w.write_u64(e.creation_time)
-                || !w.write_u64(e.last_modified_time)
-                || !w.write_u64(e.volume_row_id as u64)
-                || !w.write_u64(e.file_id_low)
-                || !w.write_u64(e.file_id_high)
-                || !w.write_u64(e.parent_id_low)
-                || !w.write_u64(e.parent_id_high)
-                || !w.write_wide(name)
-            {
+            if !w.write_entry(
+                e.is_directory,
+                e.size_bytes,
+                e.allocated_size_bytes,
+                e.allocated_size_known,
+                e.attributes,
+                e.creation_time,
+                e.last_modified_time,
+                e.volume_row_id,
+                e.file_id_low,
+                e.file_id_high,
+                e.parent_id_low,
+                e.parent_id_high,
+                name,
+            ) {
                 return false;
             }
         }
     }
     true
+}
+
+/// Two-pass direct serialization into caller-owned storage (pooled directories).
+#[must_use]
+pub fn serialize_pooled_snapshot_to(
+    directories: &BTreeMap<Vec<u16>, PooledSnapshotDirectory>,
+    destination: &mut [u8],
+) -> bool {
+    serialize_pooled_iter_to(
+        directories.len(),
+        directories.iter().map(|(k, v)| (k.as_slice(), v)),
+        destination,
+    )
+}
+
+/// Two-pass direct serialization into caller-owned storage from a pre-ordered slice.
+#[must_use]
+pub fn serialize_pooled_slice_to(
+    directories: &[(&[u16], &PooledSnapshotDirectory)],
+    destination: &mut [u8],
+) -> bool {
+    serialize_pooled_iter_to(directories.len(), directories.iter().copied(), destination)
 }
 
 #[must_use]
@@ -589,9 +692,13 @@ impl<'a> SliceReader<'a> {
         let end = self.offset.checked_add(byte_len)?;
         let slice = self.data.get(self.offset..end)?;
         let mut out = Vec::with_capacity(len_chars);
-        for &chunk in slice.as_chunks::<2>().0 {
-            out.push(u16::from_le_bytes(chunk));
-        }
+        out.extend(
+            slice
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&chunk| u16::from_le_bytes(chunk)),
+        );
         self.offset = end;
         Some(out)
     }

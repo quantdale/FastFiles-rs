@@ -4,32 +4,99 @@ use std::cmp::Ordering;
 
 use crate::win32_io::compare_string_ordinal;
 
+#[inline(always)]
+const fn ascii_upper_u16(ch: u16) -> u16 {
+    if ch >= b'a' as u16 && ch <= b'z' as u16 {
+        ch - 32
+    } else {
+        ch
+    }
+}
+
 /// Compares two UTF-16 Windows paths ordinally, case-insensitively.
+///
+/// Uses a pure-Rust ASCII uppercase fast path and falls back to Win32
+/// `CompareStringOrdinal` on the first non-ASCII code unit (`>= 0x80`) for
+/// exact Windows ordinal parity.
 #[must_use]
 pub fn compare_windows_path_u16(left: &[u16], right: &[u16]) -> Ordering {
-    compare_string_ordinal(left, right, true)
+    let min_len = left.len().min(right.len());
+    for i in 0..min_len {
+        let a = left[i];
+        let b = right[i];
+        if (a | b) >= 0x80 {
+            return compare_string_ordinal(&left[i..], &right[i..], true);
+        }
+        let ua = ascii_upper_u16(a);
+        let ub = ascii_upper_u16(b);
+        if ua != ub {
+            return ua.cmp(&ub);
+        }
+    }
+    left.len().cmp(&right.len())
 }
 
 /// Returns `true` if two UTF-16 Windows paths are ordinally equal (case-insensitive).
 #[must_use]
 pub fn windows_path_equal_u16(left: &[u16], right: &[u16]) -> bool {
-    compare_windows_path_u16(left, right) == Ordering::Equal
+    if left.len() != right.len() {
+        return false;
+    }
+    for i in 0..left.len() {
+        let a = left[i];
+        let b = right[i];
+        if (a | b) >= 0x80 {
+            return compare_string_ordinal(&left[i..], &right[i..], true) == Ordering::Equal;
+        }
+        if ascii_upper_u16(a) != ascii_upper_u16(b) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Returns `true` if two UTF-8 Windows paths are ordinally equal (case-insensitive).
 #[must_use]
 pub fn windows_path_equal(left: &str, right: &str) -> bool {
-    let l: Vec<u16> = left.encode_utf16().collect();
-    let r: Vec<u16> = right.encode_utf16().collect();
-    windows_path_equal_u16(&l, &r)
+    let lb = left.as_bytes();
+    let rb = right.as_bytes();
+    let min_len = lb.len().min(rb.len());
+    for i in 0..min_len {
+        let a = lb[i];
+        let b = rb[i];
+        if (a | b) >= 0x80 {
+            let l: Vec<u16> = left[i..].encode_utf16().collect();
+            let r: Vec<u16> = right[i..].encode_utf16().collect();
+            return windows_path_equal_u16(&l, &r);
+        }
+        if !a.eq_ignore_ascii_case(&b) {
+            return false;
+        }
+    }
+    lb.len() == rb.len()
 }
 
 /// Locale-independent ordinal ordering over UTF-8 Windows paths.
 #[must_use]
 pub fn compare_windows_path(left: &str, right: &str) -> Ordering {
-    let l: Vec<u16> = left.encode_utf16().collect();
-    let r: Vec<u16> = right.encode_utf16().collect();
-    compare_windows_path_u16(&l, &r)
+    let lb = left.as_bytes();
+    let rb = right.as_bytes();
+    let min_len = lb.len().min(rb.len());
+    for i in 0..min_len {
+        let a = lb[i];
+        let b = rb[i];
+        if (a | b) >= 0x80 {
+            let l: Vec<u16> = left[i..].encode_utf16().collect();
+            let r: Vec<u16> = right[i..].encode_utf16().collect();
+            return compare_windows_path_u16(&l, &r);
+        }
+        let ua = a.to_ascii_uppercase();
+        let ub = b.to_ascii_uppercase();
+        if ua != ub {
+            return ua.cmp(&ub);
+        }
+    }
+    lb.len().cmp(&rb.len())
 }
 
 /// Returns `true` if `left < right` under Windows ordinal case-insensitive comparison.
@@ -86,9 +153,7 @@ pub fn normalize_windows_path_for_prefix_match_u16(path: &[u16]) -> Vec<u16> {
         .map(|&ch| if ch == SLASH { BACKSLASH } else { ch })
         .collect();
 
-    let stripped = if converted.len() >= 8
-        && compare_string_ordinal(&converted[..8], &UNC_PREFIX, true) == Ordering::Equal
-    {
+    let stripped = if converted.len() >= 8 && windows_path_equal_u16(&converted[..8], &UNC_PREFIX) {
         let mut s = Vec::with_capacity(2 + converted.len() - 8);
         s.push(BACKSLASH);
         s.push(BACKSLASH);
@@ -203,5 +268,49 @@ mod tests {
         assert!(windows_path_equal(r"C:\Temp\File.txt", r"c:\temp\file.TXT"));
         assert!(case_insensitive_path_less(r"C:\a", r"C:\B"));
         assert!(!case_insensitive_path_less(r"C:\a", r"C:\A"));
+    }
+
+    #[test]
+    fn ascii_fast_path_matches_win32_ordinal_on_ascii_and_unicode() {
+        let samples = [
+            "",
+            "a",
+            "A",
+            "z",
+            "Z",
+            "[",
+            "_",
+            "`",
+            "{",
+            r"C:\Users\Alice\Document.TXT",
+            r"c:\users\alice\document.txt",
+            r"C:\Users\café\file.rs",
+            r"c:\users\CAFÉ\FILE.RS",
+            r"C:\Users\ß\test",
+            r"C:\Users\SS\test",
+            r"C:\Users\Übung",
+            r"C:\Users\übung",
+            r"C:\Users\Жизнь",
+            r"c:\users\жизнь",
+        ];
+        for &a in &samples {
+            let au: Vec<u16> = a.encode_utf16().collect();
+            for &b in &samples {
+                let bu: Vec<u16> = b.encode_utf16().collect();
+                let expected = compare_string_ordinal(&au, &bu, true);
+                assert_eq!(compare_windows_path_u16(&au, &bu), expected, "u16: {a:?} vs {b:?}");
+                assert_eq!(compare_windows_path(a, b), expected, "str: {a:?} vs {b:?}");
+                assert_eq!(
+                    windows_path_equal_u16(&au, &bu),
+                    expected == Ordering::Equal,
+                    "eq_u16: {a:?} vs {b:?}"
+                );
+                assert_eq!(
+                    windows_path_equal(a, b),
+                    expected == Ordering::Equal,
+                    "eq_str: {a:?} vs {b:?}"
+                );
+            }
+        }
     }
 }

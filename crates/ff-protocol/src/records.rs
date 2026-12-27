@@ -354,12 +354,13 @@ pub const fn is_batch_count_plausible(
     min_possible_size <= payload_size as u64
 }
 
-fn parse_batch_generic<F, const N: usize>(
+fn parse_batch_generic<F, R, const N: usize>(
     payload: &[u8],
     declared_count: u32,
     decode_fixed: impl Fn([u8; N]) -> F,
     name_len_of: impl Fn(&F) -> u16,
-) -> Option<Vec<(F, Vec<u16>)>> {
+    build_record: impl Fn(F, Vec<u16>) -> Option<R>,
+) -> Option<Vec<R>> {
     if !is_batch_count_plausible(declared_count, payload.len(), N) {
         return None;
     }
@@ -383,11 +384,15 @@ fn parse_batch_generic<F, const N: usize>(
         let name_bytes = payload.get(fixed_end..name_end)?;
 
         let mut file_name = Vec::with_capacity(name_len as usize);
-        for &chunk in name_bytes.as_chunks::<2>().0 {
-            file_name.push(u16::from_le_bytes(chunk));
-        }
+        file_name.extend(
+            name_bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&chunk| u16::from_le_bytes(chunk)),
+        );
 
-        records.push((fixed, file_name));
+        records.push(build_record(fixed, file_name)?);
         offset = name_end;
     }
 
@@ -400,91 +405,72 @@ fn parse_batch_generic<F, const N: usize>(
 
 #[must_use]
 pub fn parse_mft_batch(payload: &[u8], declared_count: u32) -> Option<Vec<MftRecordV1>> {
-    let parsed = parse_batch_generic(
+    parse_batch_generic(
         payload,
         declared_count,
         MftRecordFixedV1::from_le_bytes,
         |f| f.file_name_length_chars,
-    )?;
-    Some(
-        parsed
-            .into_iter()
-            .map(|(fixed, file_name)| MftRecordV1 { fixed, file_name })
-            .collect(),
+        |fixed, file_name| Some(MftRecordV1 { fixed, file_name }),
     )
 }
 
 #[must_use]
 pub fn parse_mft_batch_v2(payload: &[u8], declared_count: u32) -> Option<Vec<MftRecordV2>> {
-    let parsed = parse_batch_generic(
+    parse_batch_generic(
         payload,
         declared_count,
         MftRecordFixedV2::from_le_bytes,
         |f| f.file_name_length_chars,
-    )?;
-    Some(
-        parsed
-            .into_iter()
-            .map(|(fixed, file_name)| MftRecordV2 { fixed, file_name })
-            .collect(),
+        |fixed, file_name| Some(MftRecordV2 { fixed, file_name }),
     )
 }
 
 #[must_use]
 pub fn parse_usn_delta_batch(payload: &[u8], declared_count: u32) -> Option<Vec<UsnDeltaV1>> {
-    let parsed = parse_batch_generic(
+    parse_batch_generic(
         payload,
         declared_count,
         UsnDeltaFixedV1::from_le_bytes,
         |f| f.file_name_length_chars,
-    )?;
-    Some(
-        parsed
-            .into_iter()
-            .map(|(fixed, file_name)| UsnDeltaV1 { fixed, file_name })
-            .collect(),
+        |fixed, file_name| Some(UsnDeltaV1 { fixed, file_name }),
     )
 }
 
 #[must_use]
 pub fn parse_usn_delta_v2_batch(payload: &[u8], declared_count: u32) -> Option<Vec<UsnDeltaV2>> {
-    let parsed = parse_batch_generic(
+    parse_batch_generic(
         payload,
         declared_count,
         UsnDeltaFixedV2::from_le_bytes,
         |f| f.file_name_length_chars,
-    )?;
-    let mut out = Vec::with_capacity(parsed.len());
-    for (fixed, file_name) in parsed {
-        if (fixed.field_mask & !K_USN_FIELD_MASK_V2) != 0 {
-            return None;
-        }
-        out.push(UsnDeltaV2 { fixed, file_name });
-    }
-    Some(out)
+        |fixed, file_name| {
+            if (fixed.field_mask & !K_USN_FIELD_MASK_V2) != 0 {
+                return None;
+            }
+            Some(UsnDeltaV2 { fixed, file_name })
+        },
+    )
 }
 
 #[must_use]
 pub fn parse_usn_delta_v3_batch(payload: &[u8], declared_count: u32) -> Option<Vec<UsnDeltaV3>> {
-    let parsed = parse_batch_generic(
+    parse_batch_generic(
         payload,
         declared_count,
         UsnDeltaFixedV3::from_le_bytes,
         |f| f.file_name_length_chars,
-    )?;
-    let mut out = Vec::with_capacity(parsed.len());
-    for (fixed, file_name) in parsed {
-        if (fixed.field_mask & !K_USN_FIELD_MASK_ALL) != 0 {
-            return None;
-        }
-        if (fixed.field_mask & K_USN_FIELD_ALLOCATED_SIZE_BYTES) == 0
-            && fixed.allocated_size_bytes != 0
-        {
-            return None;
-        }
-        out.push(UsnDeltaV3 { fixed, file_name });
-    }
-    Some(out)
+        |fixed, file_name| {
+            if (fixed.field_mask & !K_USN_FIELD_MASK_ALL) != 0 {
+                return None;
+            }
+            if (fixed.field_mask & K_USN_FIELD_ALLOCATED_SIZE_BYTES) == 0
+                && fixed.allocated_size_bytes != 0
+            {
+                return None;
+            }
+            Some(UsnDeltaV3 { fixed, file_name })
+        },
+    )
 }
 
 #[must_use]
@@ -612,6 +598,7 @@ fn serialize_batch_generic<R, const N: usize>(
     }
 
     let mut out = Vec::with_capacity(total);
+    let mut name_scratch = [0u8; (K_MAX_FILE_NAME_LENGTH_CHARS as usize) * 2];
     for r in records {
         let len_chars = name_len_of(r);
         let name = file_name_of(r);
@@ -619,9 +606,11 @@ fn serialize_batch_generic<R, const N: usize>(
             continue;
         }
         out.extend_from_slice(&encode_fixed(r));
-        for &unit in name {
-            out.extend_from_slice(&unit.to_le_bytes());
+        let dst = &mut name_scratch[..name.len() * 2];
+        for (chunk, &unit) in dst.as_chunks_mut::<2>().0.iter_mut().zip(name) {
+            *chunk = unit.to_le_bytes();
         }
+        out.extend_from_slice(dst);
     }
     (out, count)
 }

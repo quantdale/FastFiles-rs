@@ -146,6 +146,14 @@ pub const fn compute_storage_snapshot_byte_size(
     Some(total)
 }
 
+#[inline]
+fn write_u16_le_slice(dst: &mut [u8], units: &[u16]) {
+    debug_assert_eq!(dst.len(), units.len() * 2);
+    for (chunk, &unit) in dst.as_chunks_mut::<2>().0.iter_mut().zip(units) {
+        *chunk = unit.to_le_bytes();
+    }
+}
+
 #[must_use]
 pub fn serialize_storage_snapshot_into(data: &StorageSnapshotPayload, dst: &mut [u8]) -> bool {
     if data.nodes.len() > K_STORAGE_SNAPSHOT_MAX_NODES as usize {
@@ -186,19 +194,24 @@ pub fn serialize_storage_snapshot_into(data: &StorageSnapshotPayload, dst: &mut 
     dst[offset..offset + StorageSnapshotHeader::WIRE_SIZE].copy_from_slice(&hdr_bytes);
     offset += StorageSnapshotHeader::WIRE_SIZE;
 
-    for &unit in &data.root_path {
-        dst[offset..offset + 2].copy_from_slice(&unit.to_le_bytes());
-        offset += 2;
+    let root_bytes = data.root_path.len() * 2;
+    write_u16_le_slice(&mut dst[offset..offset + root_bytes], &data.root_path);
+    offset += root_bytes;
+
+    let nodes_bytes = data.nodes.len() * StorageSnapshotNodeWire::WIRE_SIZE;
+    for (slot, node) in dst[offset..offset + nodes_bytes]
+        .as_chunks_mut::<{ StorageSnapshotNodeWire::WIRE_SIZE }>()
+        .0
+        .iter_mut()
+        .zip(&data.nodes)
+    {
+        *slot = node.to_le_bytes();
     }
-    for node in &data.nodes {
-        dst[offset..offset + StorageSnapshotNodeWire::WIRE_SIZE]
-            .copy_from_slice(&node.to_le_bytes());
-        offset += StorageSnapshotNodeWire::WIRE_SIZE;
-    }
-    for &unit in &data.name_pool {
-        dst[offset..offset + 2].copy_from_slice(&unit.to_le_bytes());
-        offset += 2;
-    }
+    offset += nodes_bytes;
+
+    let pool_bytes = data.name_pool.len() * 2;
+    write_u16_le_slice(&mut dst[offset..offset + pool_bytes], &data.name_pool);
+    offset += pool_bytes;
 
     offset as u64 == total_bytes
 }
@@ -246,9 +259,13 @@ pub fn parse_storage_snapshot(src: &[u8]) -> Option<StorageSnapshotPayload> {
     let root_end = offset.checked_add(root_bytes_len)?;
     let root_slice = src.get(offset..root_end)?;
     let mut root_path = Vec::with_capacity(hdr.root_path_chars as usize);
-    for &chunk in root_slice.as_chunks::<2>().0 {
-        root_path.push(u16::from_le_bytes(chunk));
-    }
+    root_path.extend(
+        root_slice
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&chunk| u16::from_le_bytes(chunk)),
+    );
     offset = root_end;
 
     let nodes_bytes_len =
@@ -278,9 +295,13 @@ pub fn parse_storage_snapshot(src: &[u8]) -> Option<StorageSnapshotPayload> {
     let pool_end = offset.checked_add(pool_bytes_len)?;
     let pool_slice = src.get(offset..pool_end)?;
     let mut name_pool = Vec::with_capacity(hdr.name_pool_chars as usize);
-    for &chunk in pool_slice.as_chunks::<2>().0 {
-        name_pool.push(u16::from_le_bytes(chunk));
-    }
+    name_pool.extend(
+        pool_slice
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&chunk| u16::from_le_bytes(chunk)),
+    );
 
     Some(StorageSnapshotPayload {
         root_path,
