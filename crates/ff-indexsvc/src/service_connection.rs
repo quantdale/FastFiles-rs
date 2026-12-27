@@ -14,7 +14,8 @@ use ff_protocol::commands::{
     CloseUsnJournalRequest, HandshakeAckPayload, HandshakeRejectPayload, HandshakeRejectReason,
     HandshakeRequest, IncompatibleVersionPayload, JournalResumeInvalidPayload, MessageType,
     OpenUsnJournalRequest, ScanAttemptStartedPayload, StartVolumeScanRequest,
-    StopVolumeScanRequest, VolumeId, VolumeList,
+    StartVolumeScanRequestV1, StopVolumeScanRequest, VolumeId, VolumeList,
+    are_start_volume_scan_flags_valid, is_scan_cursor_length_valid,
 };
 use ff_protocol::diagnostics::{
     DiagnosticCategory, DiagnosticCode, DiagnosticEvent, DiagnosticFormat, append_diagnostic,
@@ -166,6 +167,54 @@ fn perform_handshake(
     Some((identity, negotiated_version))
 }
 
+/// Decodes a `StartVolumeScan` frame payload strictly according to `negotiated_version`
+/// (`ServiceConnection.cpp:259-277` parity):
+/// - `major == 1` requires the 6-byte V1 header + `resume_cursor` (`payload.len() == 6 + cursor.len()`)
+/// - `major != 1` (e.g. `{2, 3}`) requires the 8-byte V2 header + `resume_cursor` (`payload.len() == 8 + cursor.len()`)
+#[must_use]
+pub fn decode_start_volume_scan_for_version(
+    payload: &[u8],
+    negotiated_version: ProtocolVersion,
+) -> Option<StartVolumeScanRequest> {
+    if negotiated_version.major == 1 {
+        let fixed_bytes: [u8; StartVolumeScanRequestV1::WIRE_SIZE] = payload
+            .get(..StartVolumeScanRequestV1::WIRE_SIZE)?
+            .try_into()
+            .ok()?;
+        let v1 = StartVolumeScanRequestV1::from_le_bytes(fixed_bytes);
+        let cursor_len = usize::from(v1.resume_cursor_len);
+        if !is_scan_cursor_length_valid(v1.resume_cursor_len)
+            || payload.len() != StartVolumeScanRequestV1::WIRE_SIZE + cursor_len
+        {
+            return None;
+        }
+        return Some(StartVolumeScanRequest {
+            volume_id: v1.volume_id,
+            flags: 0,
+            resume_cursor: payload[StartVolumeScanRequestV1::WIRE_SIZE..].to_vec(),
+        });
+    }
+
+    if payload.len() < StartVolumeScanRequest::FIXED_WIRE_SIZE {
+        return None;
+    }
+    let volume_id = VolumeId(u32::from_le_bytes(payload[0..4].try_into().ok()?));
+    let cursor_len_u16 = u16::from_le_bytes(payload[4..6].try_into().ok()?);
+    let flags = u16::from_le_bytes(payload[6..8].try_into().ok()?);
+    let cursor_len = usize::from(cursor_len_u16);
+    if !is_scan_cursor_length_valid(cursor_len_u16)
+        || !are_start_volume_scan_flags_valid(flags)
+        || payload.len() != StartVolumeScanRequest::FIXED_WIRE_SIZE + cursor_len
+    {
+        return None;
+    }
+    Some(StartVolumeScanRequest {
+        volume_id,
+        flags,
+        resume_cursor: payload[StartVolumeScanRequest::FIXED_WIRE_SIZE..].to_vec(),
+    })
+}
+
 /// Runs one `FastFiles.Svc.Ctrl` connection until disconnect, timeout, auth
 /// failure, or listener shutdown. Takes ownership of `pipe` and cleans up all
 /// owned scans, journals, and registry entries before closing `pipe`.
@@ -248,14 +297,11 @@ pub fn run_ctrl_connection(
                 }
 
                 MessageType::StartVolumeScan => {
-                    let Some(request) = StartVolumeScanRequest::decode(&frame.payload) else {
+                    let Some(request) =
+                        decode_start_volume_scan_for_version(&frame.payload, negotiated_version)
+                    else {
                         break;
                     };
-                    if negotiated_version.major == 1
-                        && frame.payload.len() != 6 + request.resume_cursor.len()
-                    {
-                        break;
-                    }
                     let Some(drive_letter) = resolve_volume_id_to_drive_letter(request.volume_id)
                     else {
                         break;

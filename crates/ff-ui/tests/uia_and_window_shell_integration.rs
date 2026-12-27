@@ -5,7 +5,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use ff_ui::features::{CommandPalette, QuickLookWindow, SettingsDialog};
 use ff_ui::shell::window_shell::WindowShell;
+use ff_ui::shell_bridge::{
+    BridgeCommandContext, BridgeHwnd, CommandPaletteHost, SettingsDialogHost,
+};
 use ff_ui_core::seams::uia_identity::uia_hash_str;
 use ff_ui_core::ui_theme::RectF;
 use ff_ui_core::uia::{
@@ -16,11 +20,12 @@ use ff_ui_win32::guards::{OleInitGuard, OwnedHwnd};
 use ff_ui_win32::native_chrome::hit_test::HTMAXBUTTON;
 use ff_ui_win32::owned_message_drain::drain_owned_messages_on_destroy;
 use ff_ui_win32::uia_bridge::{
-    K_UIA_E_ELEMENTNOTAVAILABLE, UiaAdvisedEvents, UiaMutationChannel, UiaProviderModel,
-    UiaQueuedMutation, UiaRootProvider, UiaTreeSnapshot, bind_uia_event_router,
-    disconnect_uia_provider, handle_wm_getobject,
+    K_UIA_E_ELEMENTNOTAVAILABLE, UiaActionBinding, UiaAdvisedEvents, UiaMutationChannel,
+    UiaNodeDescriptor, UiaNodeKey, UiaProviderModel, UiaQueuedMutation, UiaRootProvider,
+    UiaSurfaceNamespace, UiaTreeSnapshot, bind_uia_event_router, disconnect_uia_provider,
+    handle_wm_getobject,
 };
-use ff_ui_win32::util::{dpi_scale_for_window, to_wide_null};
+use ff_ui_win32::util::{dpi_scale_for_window, from_wide, to_wide_null};
 use parking_lot::Mutex;
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
@@ -29,26 +34,33 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{
     SafeArrayDestroy, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound,
 };
-use windows::Win32::System::Threading::GetCurrentProcess;
+use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId};
 use windows::Win32::UI::Accessibility::{
     ExpandCollapseState_Collapsed, IExpandCollapseProvider, IInvokeProvider,
     IRawElementProviderAdviseEvents, IRawElementProviderFragment, IRawElementProviderFragmentRoot,
     IRawElementProviderSimple, IScrollItemProvider, ISelectionItemProvider, ISelectionProvider,
     NavigateDirection_FirstChild, NavigateDirection_LastChild, NavigateDirection_NextSibling,
     NavigateDirection_Parent, NavigateDirection_PreviousSibling, UIA_AutomationFocusChangedEventId,
-    UIA_ControlTypePropertyId, UIA_ListItemControlTypeId, UIA_NamePropertyId, UiaAppendRuntimeId,
+    UIA_AutomationIdPropertyId, UIA_ControlTypePropertyId, UIA_ListControlTypeId,
+    UIA_ListItemControlTypeId, UIA_NamePropertyId, UIA_WindowControlTypeId, UiaAppendRuntimeId,
     UiaRootObjectId,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GWLP_USERDATA, GetClientRect,
-    GetWindowLongPtrW, IsWindow, MSG, NCCALCSIZE_PARAMS, PM_NOREMOVE, PM_REMOVE, PeekMessageW,
-    PostMessageW, PostQuitMessage, RegisterClassW, SW_HIDE, SetWindowLongPtrW, TranslateMessage,
-    WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_GETOBJECT, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCMOUSEMOVE,
-    WM_PAINT, WM_QUIT, WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    VK_DOWN, VK_ESCAPE, VK_F4, VK_F5, VK_RETURN, VK_UP,
 };
-use windows_core::{Interface, PCWSTR};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, EnumThreadWindows, FindWindowExW,
+    GWLP_USERDATA, GetClassNameW, GetClientRect, GetWindowLongPtrW, IsWindow, LB_GETCOUNT,
+    LB_GETCURSEL, MSG, NCCALCSIZE_PARAMS, PM_NOREMOVE, PM_REMOVE, PeekMessageW, PostMessageW,
+    PostQuitMessage, RegisterClassW, SW_HIDE, SendMessageW, SetWindowLongPtrW, TranslateMessage,
+    WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_GETOBJECT, WM_KEYDOWN, WM_NCCALCSIZE, WM_NCHITTEST,
+    WM_NCMOUSEMOVE, WM_PAINT, WM_QUIT, WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+};
+use windows_core::{BOOL, Interface, PCWSTR};
 
 const K_GR_GDIOBJECTS: u32 = 0;
+
+static PROCESS_WINDOW_GUARD: Mutex<()> = Mutex::new(());
 
 #[link(name = "user32")]
 unsafe extern "system" {
@@ -220,6 +232,7 @@ fn read_safearray_i32(psa: *const SAFEARRAY) -> Vec<i32> {
 
 #[test]
 fn uia_bridge_live_com_navigation_physical_bounds_invoke_and_retirement() {
+    let _win_guard = PROCESS_WINDOW_GUARD.lock();
     let hwnd_guard = create_positioned_uia_test_hwnd(150, 140, 800, 600);
     let hwnd = hwnd_guard.as_raw();
 
@@ -553,6 +566,7 @@ fn uia_bridge_live_com_navigation_physical_bounds_invoke_and_retirement() {
 
 #[test]
 fn owned_message_drain_on_real_hwnd_preserves_wm_quit_and_frees_payloads() {
+    let _win_guard = PROCESS_WINDOW_GUARD.lock();
     let handle = std::thread::spawn(|| {
         let hwnd_guard = create_positioned_uia_test_hwnd(0, 0, 200, 200);
         let hwnd = hwnd_guard.as_raw();
@@ -738,6 +752,7 @@ fn run_window_shell_smoke_cycle() -> (u32, u32) {
 
 #[test]
 fn window_shell_hwnd_smoke_nccalcsize_htmaxbutton_uia_and_zero_leak_teardown() {
+    let _win_guard = PROCESS_WINDOW_GUARD.lock();
     let handle = std::thread::spawn(|| {
         // Cycle 1 warms process-wide D2D/DWrite/uxtheme/COM caches.
         let _ = run_window_shell_smoke_cycle();
@@ -750,4 +765,385 @@ fn window_shell_hwnd_smoke_nccalcsize_htmaxbutton_uia_and_zero_leak_teardown() {
         let _ = AtomicBool::new(false).load(Ordering::Relaxed);
     });
     handle.join().expect("WindowShell smoke thread join");
+}
+
+fn find_thread_window_by_class(target_class: &str) -> Option<HWND> {
+    struct SearchState<'a> {
+        target_class: &'a str,
+        found: Option<HWND>,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: `lparam` points to stack-pinned `SearchState` for the duration of `EnumThreadWindows`.
+        let st = unsafe { &mut *(lparam.0 as *mut SearchState<'_>) };
+        let mut buf = [0u16; 128];
+        // SAFETY: `hwnd` is enumerated by Win32 `EnumThreadWindows`.
+        let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+        if len > 0 && from_wide(&buf[..len as usize]) == st.target_class {
+            st.found = Some(hwnd);
+            return BOOL::from(false);
+        }
+        BOOL::from(true)
+    }
+
+    let mut state = SearchState {
+        target_class,
+        found: None,
+    };
+    // SAFETY: Querying current thread ID and enumerating its top-level windows synchronously.
+    unsafe {
+        let tid = GetCurrentThreadId();
+        let _ = EnumThreadWindows(tid, Some(enum_proc), LPARAM((&raw mut state) as isize));
+    }
+    state.found
+}
+
+fn pump_current_thread_messages() {
+    let mut msg = MSG::default();
+    // SAFETY: Draining queued messages on the current test thread.
+    unsafe {
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+#[test]
+fn handle_message_filter_rejects_secondary_windows_without_crash() {
+    let _win_guard = PROCESS_WINDOW_GUARD.lock();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sample = dir.path().join("sample.txt");
+    std::fs::write(&sample, "quick look regression sample\n").expect("write sample");
+    let sample_str = sample.to_string_lossy().into_owned();
+
+    let handle = std::thread::spawn(move || {
+        let _ole = OleInitGuard::new().expect("OleInitialize");
+        let owner = create_positioned_uia_test_hwnd(40, 40, 900, 680);
+        let owner_hwnd = owner.as_raw();
+
+        let mut palette = CommandPalette::new(BridgeHwnd(owner_hwnd.0 as isize), Box::new(|_| {}));
+        palette.show(BridgeCommandContext {
+            in_folder_view: true,
+            has_selection: true,
+            selection_count: 1,
+            ..Default::default()
+        });
+
+        let mut settings = SettingsDialog::new(BridgeHwnd(owner_hwnd.0 as isize));
+        settings.show();
+
+        let mut quick_look = QuickLookWindow::new();
+        assert!(quick_look.show(owner_hwnd, vec![sample_str], 0, true, 1024 * 1024));
+        pump_current_thread_messages();
+
+        let palette_hwnd = find_thread_window_by_class("FastFilesCommandPaletteFrame")
+            .expect("CommandPalette HWND");
+        let settings_hwnd =
+            find_thread_window_by_class("FastFilesSettingsDialog").expect("SettingsDialog HWND");
+        let quick_look_hwnd =
+            find_thread_window_by_class("FastFilesQuickLookWindow").expect("QuickLookWindow HWND");
+
+        let edit_cls = to_wide_null("EDIT");
+        // SAFETY: Querying child `EDIT` control inside `CommandPalette`.
+        let palette_edit = unsafe {
+            FindWindowExW(
+                Some(palette_hwnd),
+                None,
+                PCWSTR(edit_cls.as_ptr()),
+                PCWSTR::null(),
+            )
+            .unwrap_or_default()
+        };
+        assert!(!palette_edit.0.is_null());
+
+        for secondary_hwnd in [
+            owner_hwnd,
+            palette_hwnd,
+            palette_edit,
+            settings_hwnd,
+            quick_look_hwnd,
+        ] {
+            assert!(
+                !WindowShell::is_shell_window(secondary_hwnd),
+                "Secondary/non-shell HWND must never pass is_shell_window"
+            );
+            for vk in [VK_F5, VK_F4, VK_RETURN, VK_ESCAPE] {
+                let msg = MSG {
+                    hwnd: secondary_hwnd,
+                    message: WM_KEYDOWN,
+                    wParam: WPARAM(usize::from(vk.0)),
+                    lParam: LPARAM(0),
+                    ..Default::default()
+                };
+                assert!(
+                    !WindowShell::handle_message_filter(secondary_hwnd, &msg),
+                    "handle_message_filter must safely return false for non-shell HWND"
+                );
+            }
+        }
+
+        quick_look.close();
+        settings.hide();
+        palette.hide();
+        pump_current_thread_messages();
+        drop(quick_look);
+        drop(settings);
+        drop(palette);
+        drop(owner);
+        pump_current_thread_messages();
+    });
+    handle.join().expect("secondary windows thread join");
+}
+
+#[test]
+fn uia_snapshot_leaf_priority_when_leaves_inserted_before_parents() {
+    let _win_guard = PROCESS_WINDOW_GUARD.lock();
+    let hwnd_guard = create_positioned_uia_test_hwnd(120, 100, 800, 600);
+    let hwnd = hwnd_guard.as_raw();
+
+    let owner_state = Arc::new(UiaOwnerState::new());
+    let snapshot = Arc::new(UiaTreeSnapshot::new(hwnd, Arc::clone(&owner_state), 1.0));
+    let channel = Arc::new(UiaMutationChannel::new(hwnd, K_WM_APP_TEST_UIA_MUTATION));
+    let advised = Arc::new(UiaAdvisedEvents::new());
+
+    let root_key = UiaNodeKey::root();
+    let file_root_key = UiaNodeKey::new(UiaSurfaceNamespace::Browse, uia_hash_str("filelist"), 0);
+    let file_leaf_key = UiaNodeKey::new(UiaSurfaceNamespace::Browse, uia_hash_str("filelist"), 1);
+    let home_pane_key = UiaNodeKey::new(UiaSurfaceNamespace::Home, uia_hash_str("homepane"), 0);
+    let home_leaf_key = UiaNodeKey::new(UiaSurfaceNamespace::Home, uia_hash_str("homepane"), 1);
+
+    let root_desc = UiaNodeDescriptor {
+        key: root_key,
+        control_type: UIA_WindowControlTypeId.0,
+        name: "FastFiles".to_owned(),
+        automation_id: "FastFiles.Root".to_owned(),
+        bounds_dip: RectF::new(0.0, 0.0, 800.0, 600.0),
+        children: vec![file_root_key, home_pane_key],
+        ..Default::default()
+    };
+
+    // Deliberately insert leaf nodes BEFORE their parent containers in `extra_nodes`.
+    let extra_nodes = vec![
+        UiaNodeDescriptor {
+            key: file_leaf_key,
+            control_type: UIA_ListItemControlTypeId.0,
+            name: "FileItem0".to_owned(),
+            automation_id: "FileList.Item.0".to_owned(),
+            bounds_dip: RectF::new(20.0, 30.0, 220.0, 60.0),
+            parent: Some(file_root_key),
+            action_binding: UiaActionBinding::NodeOnly,
+            ..Default::default()
+        },
+        UiaNodeDescriptor {
+            key: file_root_key,
+            control_type: UIA_ListControlTypeId.0,
+            name: "FileList".to_owned(),
+            automation_id: "FileList.Root".to_owned(),
+            bounds_dip: RectF::new(0.0, 0.0, 300.0, 500.0),
+            parent: Some(root_key),
+            children: vec![file_leaf_key],
+            action_binding: UiaActionBinding::NodeOnly,
+            ..Default::default()
+        },
+        UiaNodeDescriptor {
+            key: home_leaf_key,
+            control_type: UIA_ListItemControlTypeId.0,
+            name: "HomeItem0".to_owned(),
+            automation_id: "Home.Item.0.0".to_owned(),
+            bounds_dip: RectF::new(340.0, 40.0, 520.0, 90.0),
+            parent: Some(home_pane_key),
+            action_binding: UiaActionBinding::NodeOnly,
+            ..Default::default()
+        },
+        UiaNodeDescriptor {
+            key: home_pane_key,
+            control_type: UIA_ListControlTypeId.0,
+            name: "Home".to_owned(),
+            automation_id: "Home.Pane.0".to_owned(),
+            bounds_dip: RectF::new(300.0, 0.0, 780.0, 500.0),
+            parent: Some(root_key),
+            children: vec![home_leaf_key],
+            action_binding: UiaActionBinding::NodeOnly,
+            ..Default::default()
+        },
+    ];
+    snapshot.replace_tree(1.0, root_desc, extra_nodes, None);
+
+    // 1. Direct DIP hit-test must prefer deeper/smaller leaf over container even though leaf came first.
+    assert_eq!(
+        snapshot.node_from_client_dip(60.0, 45.0),
+        Some(file_leaf_key)
+    );
+    assert_eq!(
+        snapshot.node_from_client_dip(400.0, 65.0),
+        Some(home_leaf_key)
+    );
+
+    // 2. Live COM `ElementProviderFromPoint` must also return the leaf AutomationId.
+    let mut origin = POINT { x: 0, y: 0 };
+    // SAFETY: Querying client-to-screen origin on live test HWND.
+    unsafe {
+        let _ = ClientToScreen(hwnd, &mut origin);
+    }
+    let root_com: IRawElementProviderFragmentRoot =
+        UiaRootProvider::new(snapshot, channel, advised).into();
+    // SAFETY: Calling COM `ElementProviderFromPoint` and reading `UIA_AutomationIdPropertyId`.
+    unsafe {
+        let hit_file: IRawElementProviderSimple = root_com
+            .ElementProviderFromPoint(f64::from(origin.x) + 60.0, f64::from(origin.y) + 45.0)
+            .expect("hit FileList.Item.0")
+            .cast()
+            .expect("simple");
+        assert_eq!(
+            hit_file
+                .GetPropertyValue(UIA_AutomationIdPropertyId)
+                .expect("AutomationId")
+                .to_string(),
+            "FileList.Item.0"
+        );
+
+        let hit_home: IRawElementProviderSimple = root_com
+            .ElementProviderFromPoint(f64::from(origin.x) + 400.0, f64::from(origin.y) + 65.0)
+            .expect("hit Home.Item.0.0")
+            .cast()
+            .expect("simple");
+        assert_eq!(
+            hit_home
+                .GetPropertyValue(UIA_AutomationIdPropertyId)
+                .expect("AutomationId")
+                .to_string(),
+            "Home.Item.0.0"
+        );
+    }
+
+    owner_state.retire();
+    drop(hwnd_guard);
+}
+
+#[test]
+fn command_palette_keyboard_navigation_from_focused_edit_subclass() {
+    let _win_guard = PROCESS_WINDOW_GUARD.lock();
+    let handle = std::thread::spawn(|| {
+        let owner = create_positioned_uia_test_hwnd(80, 80, 900, 680);
+        let executed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let exec_cb = Arc::clone(&executed);
+
+        let mut palette = CommandPalette::new(
+            BridgeHwnd(owner.as_raw().0 as isize),
+            Box::new(move |cmd_id| {
+                exec_cb.lock().push(cmd_id.to_owned());
+            }),
+        );
+        let ctx = BridgeCommandContext {
+            in_folder_view: true,
+            has_selection: true,
+            selection_count: 1,
+            can_go_back: true,
+            can_paste: true,
+            ..Default::default()
+        };
+        palette.show(ctx.clone());
+        pump_current_thread_messages();
+        assert!(palette.is_visible());
+
+        let frame_hwnd = find_thread_window_by_class("FastFilesCommandPaletteFrame")
+            .expect("CommandPalette frame HWND");
+        let edit_cls = to_wide_null("EDIT");
+        let lb_cls = to_wide_null("LISTBOX");
+        // SAFETY: Locating `CommandPalette` child `EDIT` and `LISTBOX` HWNDs.
+        let (edit_hwnd, list_hwnd) = unsafe {
+            let ed = FindWindowExW(
+                Some(frame_hwnd),
+                None,
+                PCWSTR(edit_cls.as_ptr()),
+                PCWSTR::null(),
+            )
+            .expect("palette EDIT");
+            let lb = FindWindowExW(
+                Some(frame_hwnd),
+                None,
+                PCWSTR(lb_cls.as_ptr()),
+                PCWSTR::null(),
+            )
+            .expect("palette LISTBOX");
+            (ed, lb)
+        };
+
+        // SAFETY: Driving `VK_DOWN`, `VK_UP`, `VK_RETURN`, and `VK_ESCAPE` directly through the
+        // subclassed `EDIT` control (`K_EDIT_SUBCLASS_ID`) and reading `LISTBOX` selection state.
+        unsafe {
+            let count = SendMessageW(list_hwnd, LB_GETCOUNT, Some(WPARAM(0)), Some(LPARAM(0))).0;
+            assert!(
+                count >= 3,
+                "Expected at least 3 baseline palette commands, got {count}"
+            );
+            assert_eq!(
+                SendMessageW(list_hwnd, LB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0,
+                0
+            );
+
+            let _ = SendMessageW(
+                edit_hwnd,
+                WM_KEYDOWN,
+                Some(WPARAM(usize::from(VK_DOWN.0))),
+                Some(LPARAM(0)),
+            );
+            assert_eq!(
+                SendMessageW(list_hwnd, LB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0,
+                1
+            );
+
+            let _ = SendMessageW(
+                edit_hwnd,
+                WM_KEYDOWN,
+                Some(WPARAM(usize::from(VK_DOWN.0))),
+                Some(LPARAM(0)),
+            );
+            assert_eq!(
+                SendMessageW(list_hwnd, LB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0,
+                2
+            );
+
+            let _ = SendMessageW(
+                edit_hwnd,
+                WM_KEYDOWN,
+                Some(WPARAM(usize::from(VK_UP.0))),
+                Some(LPARAM(0)),
+            );
+            assert_eq!(
+                SendMessageW(list_hwnd, LB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0,
+                1
+            );
+
+            // `VK_RETURN` on `EDIT` executes the highlighted item and dismisses palette.
+            let _ = SendMessageW(
+                edit_hwnd,
+                WM_KEYDOWN,
+                Some(WPARAM(usize::from(VK_RETURN.0))),
+                Some(LPARAM(0)),
+            );
+            assert!(!palette.is_visible());
+            assert_eq!(executed.lock().len(), 1);
+
+            // Re-show and send `VK_ESCAPE` to `EDIT`: hides without executing a second command.
+            palette.show(ctx);
+            pump_current_thread_messages();
+            assert!(palette.is_visible());
+
+            let _ = SendMessageW(
+                edit_hwnd,
+                WM_KEYDOWN,
+                Some(WPARAM(usize::from(VK_ESCAPE.0))),
+                Some(LPARAM(0)),
+            );
+            assert!(!palette.is_visible());
+            assert_eq!(executed.lock().len(), 1);
+        }
+
+        drop(palette);
+        drop(owner);
+        pump_current_thread_messages();
+    });
+    handle.join().expect("palette keyboard nav thread join");
 }

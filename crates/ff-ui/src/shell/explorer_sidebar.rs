@@ -11,14 +11,17 @@ use ff_ui_core::seams::uia_identity::uia_hash_str;
 use ff_ui_core::ui_theme::{ColorF, RectF, UiMetrics, UiTheme};
 use ff_ui_win32::d2d_renderer::{D2DRenderer, TextStyle};
 use ff_ui_win32::drive_info::{
-    DRIVE_UNKNOWN_TYPE, DriveMetadata, find_drive_metadata_for_path, query_all_drive_metadata,
+    DRIVE_CDROM_TYPE, DRIVE_REMOTE_TYPE, DRIVE_UNKNOWN_TYPE, DriveMetadata,
+    find_drive_metadata_for_path, query_all_drive_metadata,
 };
 use ff_ui_win32::extended_path::{extended_length_path_wide, strip_extended_length_prefix};
 use ff_ui_win32::guards::{
     K_SEM_FAILCRITICALERRORS, K_SEM_NOOPENFILEERRORBOX, ThreadErrorModeGuard,
 };
 use ff_ui_win32::ui_style::{draw_rounded_rect, fill_rounded_rect, to_d2d_color, to_d2d_rect};
-use ff_ui_win32::uia_bridge::{UiaNodeDescriptor, UiaNodeKey, UiaSurfaceNamespace};
+use ff_ui_win32::uia_bridge::{
+    UiaNodeDescriptor, UiaNodeKey, UiaNodeMutationKind, UiaSurfaceNamespace,
+};
 use ff_ui_win32::util::{from_wide_null, to_wide};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{
@@ -295,6 +298,9 @@ impl ExplorerSidebar {
     }
 
     pub fn expand_path_in_tree(&mut self, path: &str) {
+        if !self.initialized {
+            self.refresh(&[]);
+        }
         let target_norm = normalize_path_for_compare(path);
         if target_norm.is_empty() || is_shell_uri(path) {
             return;
@@ -893,6 +899,63 @@ impl ExplorerSidebar {
         tree_key
     }
 
+    /// Dispatches a COM UIA pattern mutation targeting a Sidebar item by `item_hash`.
+    pub fn handle_uia_action(&mut self, item_hash: u64, kind: UiaNodeMutationKind) -> bool {
+        let mut found = None;
+        for (row_idx, vr) in self.rows.iter().enumerate() {
+            let node = &self.nodes[vr.node_id];
+            if node.row_kind != RowKind::Item {
+                continue;
+            }
+            let h = uia_hash_str(&format!(
+                "{:?}:{}:{}",
+                node.item.kind, node.item.label, node.item.path
+            ));
+            if h == item_hash {
+                found = Some((row_idx, vr.node_id));
+                break;
+            }
+        }
+        let Some((row_idx, node_id)) = found else {
+            return false;
+        };
+        match kind {
+            UiaNodeMutationKind::ScrollIntoView => {
+                self.ensure_row_visible(row_idx, self.last_bounds);
+                true
+            }
+            UiaNodeMutationKind::SetFocus => {
+                self.ensure_row_visible(row_idx, self.last_bounds);
+                true
+            }
+            UiaNodeMutationKind::Expand => {
+                if self.nodes[node_id].item.can_expand && !self.nodes[node_id].item.is_expanded {
+                    self.toggle_expand_node(node_id)
+                } else {
+                    false
+                }
+            }
+            UiaNodeMutationKind::Collapse => {
+                if self.nodes[node_id].item.can_expand && self.nodes[node_id].item.is_expanded {
+                    self.toggle_expand_node(node_id)
+                } else {
+                    false
+                }
+            }
+            UiaNodeMutationKind::Select
+            | UiaNodeMutationKind::AddToSelection
+            | UiaNodeMutationKind::RemoveFromSelection
+            | UiaNodeMutationKind::Invoke => {
+                self.ensure_row_visible(row_idx, self.last_bounds);
+                let item = self.nodes[node_id].item.clone();
+                if let Some(ref cb) = self.on_navigate {
+                    cb(&item);
+                }
+                true
+            }
+        }
+    }
+
     // =========================================================================
     // Tree Building & Layout
     // =========================================================================
@@ -932,6 +995,7 @@ impl ExplorerSidebar {
             K_GLYPH_GALLERY,
             false,
         );
+        self.add_separator();
 
         // Known folders (using KF_FLAG_DONT_VERIFY so cloud placeholders never hydrate!)
         let mut seen_pins: HashSet<String> = HashSet::new();
@@ -1037,7 +1101,8 @@ impl ExplorerSidebar {
                     label: drive.display_name(),
                     path: drive.root_path.clone(),
                     is_expanded: is_exp,
-                    can_expand: true,
+                    can_expand: drive.drive_type != DRIVE_CDROM_TYPE
+                        && drive.drive_type != DRIVE_REMOTE_TYPE,
                     depth: 1,
                     drive_type: drive.drive_type,
                     drive_total_bytes: drive.total_bytes,
@@ -1217,12 +1282,14 @@ impl ExplorerSidebar {
         let parent_depth = self.nodes[node_id].item.depth;
         if parent_depth >= K_MAX_TREE_DEPTH {
             self.nodes[node_id].item.can_expand = false;
+            self.nodes[node_id].item.is_expanded = false;
             return;
         }
         let parent_path = self.nodes[node_id].item.path.clone();
         let subfolders = enumerate_immediate_subfolders(&parent_path);
         if subfolders.is_empty() {
             self.nodes[node_id].item.can_expand = false;
+            self.nodes[node_id].item.is_expanded = false;
             return;
         }
         for (name, child_path) in subfolders {

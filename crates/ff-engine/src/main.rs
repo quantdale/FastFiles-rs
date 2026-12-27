@@ -72,6 +72,7 @@ unsafe extern "system" {
 const K_SQLITE_OPEN_MAX_ATTEMPTS: usize = 3;
 const K_SQLITE_OPEN_RETRY_DELAY: Duration = Duration::from_millis(500);
 const K_UI_OWNED_ZERO_CLIENT_GRACE: Duration = Duration::from_secs(2);
+const K_CONSOLE_CTRL_DRAIN_WAIT: Duration = Duration::from_millis(4500);
 const K_TEARDOWN_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(10);
 const K_TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
 
@@ -97,9 +98,12 @@ unsafe extern "system" {
 }
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+static SHUTDOWN_COMPLETED: AtomicBool = AtomicBool::new(false);
 static MESSAGE_WINDOW_HWND: AtomicIsize = AtomicIsize::new(0);
 static SHUTDOWN_LOCK: Mutex<()> = Mutex::new(());
 static SHUTDOWN_CV: Condvar = Condvar::new();
+static TEARDOWN_DONE_LOCK: Mutex<()> = Mutex::new(());
+static TEARDOWN_DONE_CV: Condvar = Condvar::new();
 
 #[derive(Debug, Default)]
 struct CliOptions {
@@ -175,8 +179,27 @@ fn request_shutdown() {
     }
 }
 
-unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> i32 {
+unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> i32 {
+    const CTRL_CLOSE_EVENT: u32 = 2;
+    const CTRL_LOGOFF_EVENT: u32 = 5;
+    const CTRL_SHUTDOWN_EVENT: u32 = 6;
+
     request_shutdown();
+    if matches!(
+        ctrl_type,
+        CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT
+    ) {
+        let mut guard = TEARDOWN_DONE_LOCK.lock();
+        let deadline = Instant::now() + K_CONSOLE_CTRL_DRAIN_WAIT;
+        while !SHUTDOWN_COMPLETED.load(Ordering::Acquire) {
+            if TEARDOWN_DONE_CV
+                .wait_until(&mut guard, deadline)
+                .timed_out()
+            {
+                break;
+            }
+        }
+    }
     1
 }
 
@@ -425,9 +448,13 @@ fn main() {
         .and_then(Path::parent)
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
 
-    // Self-register logon scheduled task in normal interactive mode (skipped in isolated test mode).
-    if opts.data_dir_override.is_none()
+    // Self-register logon scheduled task in normal installed mode only
+    // (skipped in `--ui-owned`, isolated test flag overrides, and release-test builds).
+    if opts.ui_owned_pid.is_none()
+        && opts.data_dir_override.is_none()
         && opts.ui_pipe_override.is_none()
+        && opts.snapshot_prefix_override.is_none()
+        && !IS_RELEASE_TEST_BUILD
         && let Some(ref exe) = exe_path
     {
         let exe_str = exe.to_string_lossy().into_owned();
@@ -446,17 +473,20 @@ fn main() {
     let db_path = data_dir.join("fastfiles.db");
 
     let pipeline = Arc::new(IndexPipeline::new());
-    if !open_pipeline_with_retries(&pipeline, &db_path) {
+    if open_pipeline_with_retries(&pipeline, &db_path) {
+        pipeline.rebuild_all(|_| {});
+    } else {
+        // Stay alive in degraded browsing mode rather than aborting UI shell browsing.
         let _ = append_diagnostic(
             &DiagnosticEvent {
                 category: DiagnosticCategory::DatabaseError,
                 code: DiagnosticCode::DatabaseOpenFailed,
                 path: db_path.display().to_string(),
+                state: "degraded-browsing-mode".to_owned(),
                 ..Default::default()
             },
             DiagnosticFormat::Text,
         );
-        std::process::exit(1);
     }
 
     let session_id = current_session_id();
@@ -655,13 +685,32 @@ fn main() {
 
     // 10s teardown watchdog so no hung pipe/Win32 handle can strand the session process.
     let teardown_done = Arc::new(AtomicBool::new(false));
+    let in_pipeline_close = Arc::new(AtomicBool::new(false));
     {
         let done = Arc::clone(&teardown_done);
+        let pipe_wd = Arc::clone(&pipeline);
+        let in_close = Arc::clone(&in_pipeline_close);
+        let path_str = exe_path
+            .as_deref()
+            .map_or_else(String::new, |p| p.display().to_string());
         let _ = thread::Builder::new()
             .name("ff-teardown-watchdog".to_owned())
             .spawn(move || {
                 thread::sleep(K_TEARDOWN_WATCHDOG_TIMEOUT);
                 if !done.load(Ordering::Acquire) {
+                    let _ = append_diagnostic(
+                        &DiagnosticEvent {
+                            category: DiagnosticCategory::VolumeStateTransition,
+                            code: DiagnosticCode::EngineParkEventFailed,
+                            path: path_str,
+                            state: "engine-teardown-watchdog-timeout".to_owned(),
+                            ..Default::default()
+                        },
+                        DiagnosticFormat::Text,
+                    );
+                    if !in_close.load(Ordering::Acquire) {
+                        pipe_wd.try_emergency_close();
+                    }
                     std::process::exit(0);
                 }
             });
@@ -679,7 +728,9 @@ fn main() {
     volume_manager.stop();
     watcher.unwatch_all();
     snapshot_publisher.stop();
+    in_pipeline_close.store(true, Ordering::Release);
     pipeline.close();
+    in_pipeline_close.store(false, Ordering::Release);
 
     if let Some(h) = msg_thread {
         let hwnd = MESSAGE_WINDOW_HWND.load(Ordering::Acquire);
@@ -693,5 +744,10 @@ fn main() {
     }
 
     teardown_done.store(true, Ordering::Release);
+    SHUTDOWN_COMPLETED.store(true, Ordering::Release);
+    {
+        let _done_guard = TEARDOWN_DONE_LOCK.lock();
+        TEARDOWN_DONE_CV.notify_all();
+    }
     let _ = WAIT_OBJECT_0;
 }

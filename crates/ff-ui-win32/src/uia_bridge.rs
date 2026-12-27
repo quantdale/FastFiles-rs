@@ -735,16 +735,41 @@ impl UiaProviderModel for UiaTreeSnapshot {
 
     fn node_from_client_dip(&self, x_dip: f32, y_dip: f32) -> Option<UiaNodeKey> {
         let guard = self.data.read();
-        // Iterate in reverse insertion order so leaf/child nodes take priority over containers.
-        for key in guard.order.iter().rev() {
-            if let Some(node) = guard.nodes.get(key)
-                && !node.is_offscreen
-                && node.bounds_dip.contains(x_dip, y_dip)
-            {
-                return Some(*key);
+        let mut best: Option<(usize, f64, usize, UiaNodeKey)> = None;
+        for (idx, &key) in guard.order.iter().enumerate() {
+            let Some(node) = guard.nodes.get(&key) else {
+                continue;
+            };
+            if node.is_offscreen || !node.bounds_dip.contains(x_dip, y_dip) {
+                continue;
+            }
+            let mut depth = 0usize;
+            let mut cursor = node.parent;
+            while let Some(parent_key) = cursor {
+                if depth >= 64 {
+                    break;
+                }
+                depth += 1;
+                cursor = guard.nodes.get(&parent_key).and_then(|p| p.parent);
+            }
+            let area = f64::from(node.bounds_dip.width()) * f64::from(node.bounds_dip.height());
+            let is_better = match best {
+                None => true,
+                Some((best_depth, best_area, best_idx, _)) => {
+                    if depth != best_depth {
+                        depth > best_depth
+                    } else if (area - best_area).abs() > 1e-3 {
+                        area < best_area
+                    } else {
+                        idx > best_idx
+                    }
+                }
+            };
+            if is_better {
+                best = Some((depth, area, idx, key));
             }
         }
-        None
+        best.map(|(_, _, _, key)| key)
     }
 
     fn selected_children(&self, container_key: UiaNodeKey) -> Vec<UiaNodeKey> {
@@ -1738,40 +1763,34 @@ pub fn bind_uia_event_router(
     channel: Arc<UiaMutationChannel>,
     advised: Arc<UiaAdvisedEvents>,
 ) {
-    let root_com: IRawElementProviderSimple =
-        UiaRootProvider::new(Arc::clone(&model), channel.clone(), advised.clone()).into();
-    let raw_root = root_com.as_raw() as usize;
-    // Keep `root_com` alive inside the sink closure for the lifetime of the router.
-    let _keep_alive = root_com;
     router.set(move |notification| {
         if !model.owner_state().is_alive() {
             return;
         }
-        // SAFETY: `_keep_alive` is captured by `move` in this closure? No, wait:
-        // let's reconstruct safely from a `Send + Sync` `AgileReference` or `UiaRootProvider`!
-        let _ = raw_root;
         let root: IRawElementProviderSimple = UiaRootProvider::new(
             Arc::clone(&model),
             Arc::clone(&channel),
             Arc::clone(&advised),
         )
         .into();
-        let target_key = if notification.treemap && notification.treemap_tile_hash != 0 {
-            Some(UiaNodeKey::new(
+        let root_key = model.root_key();
+        let effective_key = if notification.treemap && notification.treemap_tile_hash != 0 {
+            UiaNodeKey::new(
                 UiaSurfaceNamespace::Treemap,
                 notification.treemap_scope_hash,
                 notification.treemap_tile_hash,
-            ))
+            )
         } else if notification.treemap {
-            Some(UiaNodeKey::new(
+            UiaNodeKey::new(
                 UiaSurfaceNamespace::Treemap,
                 notification.treemap_scope_hash,
                 0,
-            ))
+            )
         } else {
-            model.focus_key()
+            model.focus_key().unwrap_or(root_key)
         };
-        let target = target_key
+        let target = (effective_key != root_key)
+            .then_some(effective_key)
             .filter(|k| model.resolve_node(*k).is_some())
             .and_then(|k| {
                 make_provider_for_key(
@@ -1783,13 +1802,8 @@ pub fn bind_uia_event_router(
                 .cast::<IRawElementProviderSimple>()
                 .ok()
             });
-        let mut rid = target_key.map(|k| k.runtime_id_parts());
-        raise_uia_notification(
-            &root,
-            target.as_ref(),
-            rid.as_mut().map(|r| r.as_mut_slice()),
-            notification,
-        );
+        let mut rid = effective_key.runtime_id_parts();
+        raise_uia_notification(&root, target.as_ref(), Some(&mut rid), notification);
     });
 }
 
@@ -1934,5 +1948,74 @@ mod tests {
                 .expect_err("retired root must fail");
             assert_eq!(retired_err.code(), K_UIA_E_ELEMENTNOTAVAILABLE);
         }
+    }
+
+    #[test]
+    fn hit_test_prefers_deepest_child_even_when_inserted_before_parent() {
+        let owner_state = Arc::new(UiaOwnerState::new());
+        let snapshot = Arc::new(UiaTreeSnapshot::new(
+            HWND::default(),
+            Arc::clone(&owner_state),
+            1.0,
+        ));
+        let root_key = UiaNodeKey::root();
+        let container_key = UiaNodeKey::new(UiaSurfaceNamespace::Home, 10, 0);
+        let item_key = UiaNodeKey::new(UiaSurfaceNamespace::Home, 10, 200);
+        let inner_btn_key = UiaNodeKey::new(UiaSurfaceNamespace::Home, 10, 201);
+
+        // Insert leaf items *before* their parent container, mimicking `sync_from_uia_surface`.
+        let root_desc = UiaNodeDescriptor {
+            key: root_key,
+            bounds_dip: RectF::new(0.0, 0.0, 1000.0, 800.0),
+            children: vec![container_key],
+            ..Default::default()
+        };
+        let item_desc = UiaNodeDescriptor {
+            key: item_key,
+            parent: Some(container_key),
+            bounds_dip: RectF::new(20.0, 20.0, 300.0, 80.0),
+            children: vec![inner_btn_key],
+            ..Default::default()
+        };
+        let inner_btn_desc = UiaNodeDescriptor {
+            key: inner_btn_key,
+            parent: Some(item_key),
+            bounds_dip: RectF::new(250.0, 30.0, 290.0, 70.0),
+            ..Default::default()
+        };
+        let container_desc = UiaNodeDescriptor {
+            key: container_key,
+            parent: Some(root_key),
+            bounds_dip: RectF::new(10.0, 10.0, 500.0, 400.0),
+            children: vec![item_key],
+            ..Default::default()
+        };
+        snapshot.replace_tree(
+            1.0,
+            root_desc,
+            vec![item_desc, inner_btn_desc, container_desc],
+            None,
+        );
+
+        assert_eq!(
+            snapshot.node_from_client_dip(270.0, 50.0),
+            Some(inner_btn_key)
+        );
+        assert_eq!(snapshot.node_from_client_dip(100.0, 50.0), Some(item_key));
+        assert_eq!(
+            snapshot.node_from_client_dip(400.0, 300.0),
+            Some(container_key)
+        );
+        assert_eq!(snapshot.node_from_client_dip(800.0, 700.0), Some(root_key));
+
+        // Verify `bind_uia_event_router` handles non-treemap StructureChanged with `focus_key == None`.
+        let channel = Arc::new(UiaMutationChannel::new(HWND::default(), 0x8001));
+        let advised = Arc::new(UiaAdvisedEvents::new());
+        let mut router = UiaEventRouter::new();
+        bind_uia_event_router(&mut router, snapshot, channel, advised);
+        router.notify(&UiaEventNotification {
+            kind: UiaEventKind::StructureChanged,
+            ..Default::default()
+        });
     }
 }

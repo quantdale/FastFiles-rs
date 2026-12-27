@@ -105,7 +105,10 @@ fn main() {
 
         // SAFETY: Querying active window on UI thread for modeless dialog routing.
         let active_dlg = unsafe { GetActiveWindow() };
-        if !active_dlg.0.is_null() && active_dlg != main_hwnd && active_dlg != HWND::default() {
+        if !active_dlg.0.is_null()
+            && active_dlg != HWND::default()
+            && !WindowShell::is_shell_window(active_dlg)
+        {
             // SAFETY: Route Tab/Esc/Enter cleanly for modeless dialogs (Settings/Command Palette/Quick Look).
             if unsafe { IsDialogMessageW(active_dlg, &msg).as_bool() } {
                 continue;

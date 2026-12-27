@@ -141,6 +141,16 @@ impl SnapshotPublisher {
         self.generation.load(Ordering::Acquire)
     }
 
+    #[must_use]
+    pub fn current_generation_and_section_name(&self) -> (u64, String) {
+        let state = self.state.lock();
+        let generation = self.generation.load(Ordering::Acquire);
+        if state.section_prefix.is_empty() || generation == 0 {
+            return (generation, String::new());
+        }
+        (generation, format!("{}.{generation}", state.section_prefix))
+    }
+
     pub fn publish(
         &self,
         directories: &BTreeMap<Vec<u16>, SnapshotDirectory>,

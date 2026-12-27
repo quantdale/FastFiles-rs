@@ -13,8 +13,10 @@ use ff_indexsvc::command_surface::{is_allowed_client_request, should_revalidate}
 use ff_indexsvc::connection_registry::ConnectionRegistry;
 use ff_indexsvc::scan_attempt_barrier::{ScanAttemptBarrierDecision, apply_scan_attempt_barrier};
 use ff_indexsvc::scan_worker_boundary::{ScanWorkerExceptionKind, run_scan_worker_boundary};
+use ff_indexsvc::service_connection::decode_start_volume_scan_for_version;
 use ff_indexsvc::volume_scanner::ScanRunResult;
-use ff_protocol::commands::{MessageType, VolumeId};
+use ff_protocol::commands::{MessageType, StartVolumeScanRequest, VolumeId};
+use ff_protocol::version::ProtocolVersion;
 use tempfile::NamedTempFile;
 
 #[test]
@@ -121,9 +123,8 @@ fn scan_worker_boundary_catches_panic_and_aborts_without_emitting_scan_complete(
     let tmp = NamedTempFile::new().expect("temp file");
     let handle = tmp.as_file().as_handle();
 
-    // 1. Panic inside worker is caught, sets transport_failed, invokes on_panic, never emits ScanComplete.
+    // 1. Panic inside worker is caught, sets transport_failed, invokes on_panic, never writes ScanComplete.
     let transport_failed = AtomicBool::new(false);
-    let scan_complete_emitted = AtomicBool::new(false);
     let abort_called = AtomicBool::new(false);
     let panic_called = AtomicBool::new(false);
 
@@ -144,7 +145,7 @@ fn scan_worker_boundary_catches_panic_and_aborts_without_emitting_scan_complete(
     assert!(transport_failed.load(Ordering::Relaxed));
     assert!(panic_called.load(Ordering::Relaxed));
     assert!(!abort_called.load(Ordering::Relaxed));
-    assert!(!scan_complete_emitted.load(Ordering::Relaxed));
+    assert_eq!(tmp.as_file().metadata().expect("metadata").len(), 0);
 
     // 2. FailureAbortedConnection / TransportFailed triggers connection abort.
     for abort_outcome in [
@@ -187,4 +188,46 @@ fn scan_worker_boundary_catches_panic_and_aborts_without_emitting_scan_complete(
         assert!(!tf.load(Ordering::Relaxed));
         assert!(!aborted.load(Ordering::Relaxed));
     }
+}
+
+#[test]
+fn start_volume_scan_rejects_v1_payload_on_v2_3_connection() {
+    let req = StartVolumeScanRequest {
+        volume_id: VolumeId(7),
+        flags: 0,
+        resume_cursor: vec![0xAA, 0xBB],
+    };
+    let v1_payload = req.encode_v1().expect("encode v1");
+    let v2_payload = req.encode().expect("encode v2");
+    assert_eq!(v1_payload.len(), 6 + 2);
+    assert_eq!(v2_payload.len(), 8 + 2);
+
+    let v2_3 = ProtocolVersion::new(2, 3);
+    let v1_0 = ProtocolVersion::new(1, 0);
+
+    // On a {2, 3} connection, legacy 6-byte V1 payload (including empty cursor 6B and 2B cursor 8B)
+    // must be rejected.
+    let empty_v1 = StartVolumeScanRequest {
+        volume_id: VolumeId(7),
+        flags: 0,
+        resume_cursor: Vec::new(),
+    }
+    .encode_v1()
+    .expect("encode empty v1");
+    assert_eq!(empty_v1.len(), 6);
+    assert!(decode_start_volume_scan_for_version(&empty_v1, v2_3).is_none());
+    assert!(decode_start_volume_scan_for_version(&v1_payload, v2_3).is_none());
+
+    // Valid V2 payload succeeds on {2, 3}.
+    assert_eq!(
+        decode_start_volume_scan_for_version(&v2_payload, v2_3),
+        Some(req.clone())
+    );
+
+    // On a {1, 0} connection, V1 succeeds and V2 is rejected.
+    assert_eq!(
+        decode_start_volume_scan_for_version(&v1_payload, v1_0),
+        Some(req)
+    );
+    assert!(decode_start_volume_scan_for_version(&v2_payload, v1_0).is_none());
 }

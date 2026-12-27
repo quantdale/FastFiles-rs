@@ -1286,6 +1286,16 @@ impl FileOperations {
         }
     }
 
+    #[must_use]
+    pub fn can_undo(&self) -> bool {
+        self.history.lock().can_undo()
+    }
+
+    #[must_use]
+    pub fn can_redo(&self) -> bool {
+        self.history.lock().can_redo()
+    }
+
     pub fn execute_undo(&self) -> bool {
         let Some((token, op)) = self.history.lock().begin_undo() else {
             return false;
@@ -1349,6 +1359,87 @@ impl FileOperations {
                 });
                 req.restore_paths = op.paths;
                 self.enqueue_internal(req);
+                true
+            }
+        }
+    }
+
+    pub fn execute_redo(&self) -> bool {
+        let Some((token, op)) = self.history.lock().begin_redo() else {
+            return false;
+        };
+        match op.kind {
+            ReversibleOperationKind::Rename => {
+                if op.paths.len() == 1 {
+                    let item = &op.paths[0];
+                    let target_name = leaf_name_of(&item.resulting_path);
+                    self.enqueue(BridgeFileOpRequest {
+                        kind: BridgeFileOpKind::Rename,
+                        sources: vec![item.original_path.clone()],
+                        destination: String::new(),
+                        new_name: target_name,
+                        recycle: true,
+                        record_history: false,
+                        clears_cut_clipboard: false,
+                        cut_clipboard_sequence: 0,
+                        undo_token: token,
+                        batch_rename_pairs: Vec::new(),
+                    });
+                } else {
+                    let pairs = op
+                        .paths
+                        .iter()
+                        .map(|p| (p.original_path.clone(), leaf_name_of(&p.resulting_path)))
+                        .collect();
+                    self.enqueue_batch_rename(pairs, false, token);
+                }
+                true
+            }
+            ReversibleOperationKind::Move => {
+                let mut req = QueuedRequest::from(BridgeFileOpRequest {
+                    kind: BridgeFileOpKind::Move,
+                    sources: Vec::new(),
+                    destination: String::new(),
+                    new_name: String::new(),
+                    recycle: true,
+                    record_history: false,
+                    clears_cut_clipboard: false,
+                    cut_clipboard_sequence: 0,
+                    undo_token: token,
+                    batch_rename_pairs: Vec::new(),
+                });
+                // Swap original/resulting so the batched move pipeline moves `original_path` back to `resulting_path`.
+                req.restore_paths = op
+                    .paths
+                    .into_iter()
+                    .map(|p| ReversiblePath {
+                        original_path: p.resulting_path,
+                        resulting_path: p.original_path,
+                        shell_item_id: Vec::new(),
+                    })
+                    .collect();
+                self.enqueue_internal(req);
+                true
+            }
+            ReversibleOperationKind::RecycleDelete => {
+                let sources = op
+                    .paths
+                    .into_iter()
+                    .map(|p| p.original_path)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                self.enqueue(BridgeFileOpRequest {
+                    kind: BridgeFileOpKind::Delete,
+                    sources,
+                    destination: String::new(),
+                    new_name: String::new(),
+                    recycle: true,
+                    record_history: false,
+                    clears_cut_clipboard: false,
+                    cut_clipboard_sequence: 0,
+                    undo_token: token,
+                    batch_rename_pairs: Vec::new(),
+                });
                 true
             }
         }

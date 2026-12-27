@@ -757,10 +757,14 @@ mod tests {
             self.write_pos += rec_len as usize;
         }
 
-        fn finalize(&mut self, usn: u16, write_on_disk_protection: bool) {
+        fn finalize_without_usa(&mut self) {
             write_u32_le(&mut self.buf, self.write_pos, 0xFFFF_FFFF);
             self.write_pos += 8;
             write_u32_le(&mut self.buf, 24, self.write_pos as u32);
+        }
+
+        fn finalize(&mut self, usn: u16, write_on_disk_protection: bool) {
+            self.finalize_without_usa();
 
             let sector_count = self.buf.len() / 512;
             let usa_off = 48usize;
@@ -1343,20 +1347,19 @@ mod tests {
         assert!(parse_mft_data_runs(&resident_only.buf, 1000).is_none());
         assert!(parse_mft_data_runs(&[0u8; 16], 1000).is_none());
 
-        // 10) >= 65536 extents rejected.
-        // Each 3-byte run [0x11, 0x01, 0x01] advances LCN by 1 with length 1.
-        // 65536 runs * 3 bytes + 1 terminator = 196609 bytes.
-        let mut many_runs = Vec::with_capacity(MAX_MFT_DATA_RUN_EXTENTS * 3 + 1);
+        // 10) Exact limit (65_536 extents) succeeds, while 65_537 extents (> MAX_MFT_DATA_RUN_EXTENTS) is rejected.
+        // Uses finalize_without_usa() so large records do not overwrite attribute headers with USA entries.
+        let mut at_limit_runs = Vec::with_capacity(MAX_MFT_DATA_RUN_EXTENTS * 3 + 1);
         for _ in 0..MAX_MFT_DATA_RUN_EXTENTS {
-            many_runs.extend_from_slice(&[0x11, 0x01, 0x01]);
+            at_limit_runs.extend_from_slice(&[0x11, 0x01, 0x01]);
         }
-        many_runs.push(0x00);
-        let rec_len = (64 + many_runs.len() + 7) & !7;
-        let record_size = 512 + rec_len + 64;
-        let mut large_mft = SyntheticMftBuilder::new(record_size, 0x0001);
-        large_mft.add_standard_info(10, 20, 30, 0x06);
-        large_mft.add_non_resident_data_with_runs(
-            &many_runs,
+        at_limit_runs.push(0x00);
+        let at_limit_rec_len = (64 + at_limit_runs.len() + 7) & !7;
+        let at_limit_record_size = 512 + at_limit_rec_len + 64;
+        let mut at_limit_mft = SyntheticMftBuilder::new(at_limit_record_size, 0x0001);
+        at_limit_mft.add_standard_info(10, 20, 30, 0x06);
+        at_limit_mft.add_non_resident_data_with_runs(
+            &at_limit_runs,
             1_000_000_000,
             1_000_000_000,
             1_000_000_000,
@@ -1364,7 +1367,30 @@ mod tests {
             0,
             64,
         );
-        large_mft.finalize(0x070A, false);
-        assert!(parse_mft_data_runs(&large_mft.buf, 1_000_000).is_none());
+        at_limit_mft.finalize_without_usa();
+        let parsed_at_limit = parse_mft_data_runs(&at_limit_mft.buf, 1_000_000)
+            .expect("65_536 extents should succeed");
+        assert_eq!(parsed_at_limit.extents.len(), MAX_MFT_DATA_RUN_EXTENTS);
+
+        let mut over_limit_runs = Vec::with_capacity((MAX_MFT_DATA_RUN_EXTENTS + 1) * 3 + 1);
+        for _ in 0..=MAX_MFT_DATA_RUN_EXTENTS {
+            over_limit_runs.extend_from_slice(&[0x11, 0x01, 0x01]);
+        }
+        over_limit_runs.push(0x00);
+        let over_limit_rec_len = (64 + over_limit_runs.len() + 7) & !7;
+        let over_limit_record_size = 512 + over_limit_rec_len + 64;
+        let mut over_limit_mft = SyntheticMftBuilder::new(over_limit_record_size, 0x0001);
+        over_limit_mft.add_standard_info(10, 20, 30, 0x06);
+        over_limit_mft.add_non_resident_data_with_runs(
+            &over_limit_runs,
+            1_000_000_000,
+            1_000_000_000,
+            1_000_000_000,
+            0,
+            0,
+            64,
+        );
+        over_limit_mft.finalize_without_usa();
+        assert!(parse_mft_data_runs(&over_limit_mft.buf, 1_000_000).is_none());
     }
 }

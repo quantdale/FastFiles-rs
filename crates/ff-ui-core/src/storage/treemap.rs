@@ -818,18 +818,15 @@ impl CushionTreemap {
             return;
         }
 
-        let inv_cell_w = Self::GRID_COLS as f32 / self.width;
-        let inv_cell_h = Self::GRID_ROWS as f32 / self.height;
-
         let cell_range = |r: &RectF| -> (u32, u32, u32, u32) {
-            let gx0 = (r.left * inv_cell_w).floor() as i32;
-            let gy0 = (r.top * inv_cell_h).floor() as i32;
-            let gx1 = (r.left.max(r.right - 0.001) * inv_cell_w).floor() as i32;
-            let gy1 = (r.top.max(r.bottom - 0.001) * inv_cell_h).floor() as i32;
+            let gx0 = ((r.left / self.width) * Self::GRID_COLS as f32).floor() as i32;
+            let gy0 = ((r.top / self.height) * Self::GRID_ROWS as f32).floor() as i32;
+            let gx1 = ((r.right / self.width) * Self::GRID_COLS as f32).floor() as i32;
+            let gy1 = ((r.bottom / self.height) * Self::GRID_ROWS as f32).floor() as i32;
             let x0 = gx0.clamp(0, Self::GRID_COLS as i32 - 1) as u32;
             let y0 = gy0.clamp(0, Self::GRID_ROWS as i32 - 1) as u32;
-            let x1 = gx1.clamp(0, Self::GRID_COLS as i32 - 1) as u32;
-            let y1 = gy1.clamp(0, Self::GRID_ROWS as i32 - 1) as u32;
+            let x1 = gx1.clamp(0, Self::GRID_COLS as i32 - 1).max(x0 as i32) as u32;
+            let y1 = gy1.clamp(0, Self::GRID_ROWS as i32 - 1).max(y0 as i32) as u32;
             (x0, y0, x1, y1)
         };
 

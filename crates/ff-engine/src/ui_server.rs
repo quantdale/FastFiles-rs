@@ -38,9 +38,7 @@ use ff_protocol::ui_protocol::{
     parse_request_storage_snapshot, serialize_indexed_search_response,
     serialize_indexed_search_response_v2, serialize_storage_snapshot_ready,
 };
-use ff_protocol::windows_path::{
-    compare_windows_path_u16, is_same_or_descendant_windows_path_u16, windows_path_equal_u16,
-};
+use ff_protocol::windows_path::{compare_windows_path_u16, is_same_or_descendant_windows_path_u16};
 use ff_setup::identifiers::ui_ctrl_pipe_name;
 use ff_setup::security_descriptors::build_current_user_pipe_security_descriptor;
 use parking_lot::{Condvar, Mutex};
@@ -58,7 +56,7 @@ use crate::index_pipeline::{IndexPipeline, K_INITIAL_INDEXED_EXPORT_DIRECTORIES}
 use crate::snapshot_publisher::{SnapshotPublisher, StorageSnapshotPublisher};
 use crate::volume_identity::resolve_drive_letter_for_volume_key;
 use crate::volume_session_manager::VolumeSessionManager;
-use crate::win32_util::normalize_path_u16;
+use crate::win32_util::{create_guid_braced_string, normalize_path_u16};
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -164,6 +162,7 @@ struct DirectoryQueueState {
 }
 
 struct QueuedSearchJob {
+    job_seq: u64,
     client_id: u64,
     request_id: u64,
     request: IndexedSearchRequest,
@@ -172,9 +171,10 @@ struct QueuedSearchJob {
 struct SearchCoordinatorState {
     stopping: bool,
     active_count: usize,
+    next_job_seq: u64,
     queue: VecDeque<QueuedSearchJob>,
-    latest_request_by_client: HashMap<u64, u64>,
-    cancelled_requests: HashSet<(u64, u64)>,
+    latest_job_by_client: HashMap<u64, (u64, u64)>,
+    cancelled_jobs: HashSet<u64>,
 }
 
 struct SearchCoordinator {
@@ -190,9 +190,10 @@ impl SearchCoordinator {
             state: Mutex::new(SearchCoordinatorState {
                 stopping: false,
                 active_count: 0,
+                next_job_seq: 1,
                 queue: VecDeque::new(),
-                latest_request_by_client: HashMap::new(),
-                cancelled_requests: HashSet::new(),
+                latest_job_by_client: HashMap::new(),
+                cancelled_jobs: HashSet::new(),
             }),
             cv: Condvar::new(),
             drained_cv: Condvar::new(),
@@ -205,7 +206,8 @@ impl SearchCoordinator {
             let mut guard = self.state.lock();
             guard.stopping = false;
             guard.queue.clear();
-            guard.cancelled_requests.clear();
+            guard.cancelled_jobs.clear();
+            guard.latest_job_by_client.clear();
         }
         let mut handles = self.workers.lock();
         handles.clear();
@@ -243,37 +245,45 @@ impl SearchCoordinator {
         &self,
         client_id: u64,
         request: IndexedSearchRequest,
-    ) -> Result<(), (u64, IndexedSearchStatus)> {
+    ) -> Result<u64, (u64, IndexedSearchStatus)> {
         let request_id = request.request_id;
         let mut guard = self.state.lock();
         if guard.stopping {
             return Err((request_id, IndexedSearchStatus::Unavailable));
         }
-        if let Some(&prev) = guard.latest_request_by_client.get(&client_id)
-            && prev != request_id
-        {
-            guard.cancelled_requests.insert((client_id, prev));
-        }
-        guard.latest_request_by_client.insert(client_id, request_id);
 
+        if let Some((_, prev_seq)) = guard.latest_job_by_client.get(&client_id).copied() {
+            guard.cancelled_jobs.insert(prev_seq);
+        }
         guard.queue.retain(|j| j.client_id != client_id);
 
         if guard.queue.len() >= K_MAX_QUEUED_SEARCHES {
             return Err((request_id, IndexedSearchStatus::Unavailable));
         }
 
+        let job_seq = guard.next_job_seq;
+        guard.next_job_seq = guard.next_job_seq.wrapping_add(1).max(1);
+        guard
+            .latest_job_by_client
+            .insert(client_id, (request_id, job_seq));
+
         guard.queue.push_back(QueuedSearchJob {
+            job_seq,
             client_id,
             request_id,
             request,
         });
         self.cv.notify_one();
-        Ok(())
+        Ok(job_seq)
     }
 
     fn cancel(&self, client_id: u64, request_id: u64) {
         let mut guard = self.state.lock();
-        guard.cancelled_requests.insert((client_id, request_id));
+        if let Some(&(latest_req, latest_seq)) = guard.latest_job_by_client.get(&client_id)
+            && latest_req == request_id
+        {
+            guard.cancelled_jobs.insert(latest_seq);
+        }
         guard
             .queue
             .retain(|j| !(j.client_id == client_id && j.request_id == request_id));
@@ -281,21 +291,29 @@ impl SearchCoordinator {
 
     fn remove_client(&self, client_id: u64) {
         let mut guard = self.state.lock();
-        guard.latest_request_by_client.remove(&client_id);
+        if let Some((_, latest_seq)) = guard.latest_job_by_client.remove(&client_id) {
+            guard.cancelled_jobs.insert(latest_seq);
+        }
         guard.queue.retain(|j| j.client_id != client_id);
-        guard
-            .cancelled_requests
-            .retain(|(cid, _)| *cid != client_id);
     }
 
-    fn is_cancelled(&self, client_id: u64, request_id: u64) -> bool {
+    fn is_job_cancelled(&self, client_id: u64, job_seq: u64) -> bool {
         let guard = self.state.lock();
         guard.stopping
-            || guard.cancelled_requests.contains(&(client_id, request_id))
+            || guard.cancelled_jobs.contains(&job_seq)
             || guard
-                .latest_request_by_client
+                .latest_job_by_client
                 .get(&client_id)
-                .is_some_and(|&latest| latest != request_id)
+                .is_none_or(|&(_, latest_seq)| latest_seq != job_seq)
+    }
+
+    fn finish_job(&self, job_seq: u64) {
+        let mut guard = self.state.lock();
+        guard.cancelled_jobs.remove(&job_seq);
+        guard.active_count = guard.active_count.saturating_sub(1);
+        if guard.active_count == 0 {
+            self.drained_cv.notify_all();
+        }
     }
 }
 
@@ -381,8 +399,10 @@ pub struct UiServer {
     volume_manager: Arc<VolumeSessionManager>,
     background_crawler: Arc<BackgroundVolumeCrawler>,
     listener: PipeListener,
+    instance_id: String,
     session_id: AtomicU64,
     next_client_id: AtomicU64,
+    storage_snapshot_seq: AtomicU64,
     clients: Mutex<HashMap<u64, Arc<ClientSession>>>,
     client_reader_threads: Mutex<Vec<JoinHandle<()>>>,
     dir_queue_state: Mutex<DirectoryQueueState>,
@@ -408,6 +428,8 @@ impl UiServer {
         volume_manager: Arc<VolumeSessionManager>,
         background_crawler: Arc<BackgroundVolumeCrawler>,
     ) -> Self {
+        let instance_id =
+            create_guid_braced_string().unwrap_or_else(|| format!("pid{}", std::process::id()));
         Self {
             pipeline,
             snapshot_publisher,
@@ -416,8 +438,10 @@ impl UiServer {
             volume_manager,
             background_crawler,
             listener: PipeListener::new(),
+            instance_id,
             session_id: AtomicU64::new(0),
             next_client_id: AtomicU64::new(1),
+            storage_snapshot_seq: AtomicU64::new(1),
             clients: Mutex::new(HashMap::new()),
             client_reader_threads: Mutex::new(Vec::new()),
             dir_queue_state: Mutex::new(DirectoryQueueState {
@@ -579,7 +603,7 @@ impl UiServer {
                         per_vol_budget,
                     );
                     for (path, dir) in vol_dirs {
-                        pooled_map.insert(path, dir);
+                        pooled_map.insert(normalize_path_u16(&path), dir);
                     }
                 }
             }
@@ -767,14 +791,12 @@ impl UiServer {
                     let mut guard = client.outbound_mutex.lock();
                     guard.subscribed = true;
                 }
-                let section_u16: Vec<u16> = self
+                let (generation_id, section_name) = self
                     .snapshot_publisher
-                    .current_section_name()
-                    .encode_utf16()
-                    .collect();
+                    .current_generation_and_section_name();
                 let ack = SubscribeAckPayload {
-                    generation_id: self.snapshot_publisher.current_generation(),
-                    section_name: section_u16,
+                    generation_id,
+                    section_name: section_name.encode_utf16().collect(),
                 };
                 if let Some(encoded) = ack.encode() {
                     client.enqueue_discrete(UiMessageType::SubscribeAck, encoded);
@@ -955,19 +977,17 @@ impl UiServer {
         if self.pipeline.has_indexed_entries()
             && let Some((vol_row_id, drive_prefix)) =
                 self.resolve_volume_and_prefix_for_path(&work.path_u16)
+            && let Some(matched_dir) = self.pipeline.export_single_directory_snapshot(
+                vol_row_id,
+                &drive_prefix,
+                &work.path_u16,
+            )
         {
-            let exported =
-                self.pipeline
-                    .export_directory_snapshot_bounded(vol_row_id, &drive_prefix, 64);
-            if let Some((_, matched_dir)) = exported
-                .into_iter()
-                .find(|(p, _)| windows_path_equal_u16(p, &work.path_u16))
-            {
-                dir = matched_dir;
-                indexed_backed = true;
-            }
+            dir = matched_dir;
+            indexed_backed = true;
         }
 
+        let mut error_reason: Option<DirectoryErrorReason> = None;
         if !indexed_backed {
             let degraded = enumerate_directory_degraded(&work.path_u16);
             match degraded.status {
@@ -995,34 +1015,22 @@ impl UiServer {
                     });
                 }
                 EnumerationStatus::AccessDenied => {
-                    self.send_directory_error(
-                        work.client_id,
-                        DirectoryErrorReason::AccessDenied,
-                        &work.path_u16,
-                    );
-                    return;
+                    dir.status = DirectoryEnumerationStatus::AccessDenied;
+                    error_reason = Some(DirectoryErrorReason::AccessDenied);
                 }
                 EnumerationStatus::NotFound => {
-                    self.send_directory_error(
-                        work.client_id,
-                        DirectoryErrorReason::NoLongerAvailable,
-                        &work.path_u16,
-                    );
-                    return;
+                    dir.status = DirectoryEnumerationStatus::NotFound;
+                    error_reason = Some(DirectoryErrorReason::NoLongerAvailable);
                 }
                 EnumerationStatus::IoError => {
-                    self.send_directory_error(
-                        work.client_id,
-                        DirectoryErrorReason::EnumerationFailed,
-                        &work.path_u16,
-                    );
-                    return;
+                    dir.status = DirectoryEnumerationStatus::IoError;
+                    error_reason = Some(DirectoryErrorReason::EnumerationFailed);
                 }
             }
         }
 
-        // Epoch check before re-registering directory watcher so a concurrent
-        // `ReleaseDirectoryWatches` invalidation is not undone.
+        // Epoch check before updating working set or registering directory watcher so
+        // a concurrent `ReleaseDirectoryWatches` invalidation is not undone.
         let current_epoch = self.working_set.lock().directory_watch_epoch;
         if work.epoch_at_enqueue != current_epoch {
             return;
@@ -1034,6 +1042,12 @@ impl UiServer {
                 return;
             }
             ws.touch_or_insert(work.path_u16.clone(), dir, indexed_backed, &self.watcher);
+        }
+
+        if let Some(reason) = error_reason {
+            self.publish_snapshot();
+            self.send_directory_error(work.client_id, reason, &work.path_u16);
+            return;
         }
 
         if !indexed_backed {
@@ -1164,18 +1178,18 @@ impl UiServer {
 
             if !self
                 .search_coordinator
-                .is_cancelled(job.client_id, job.request_id)
+                .is_job_cancelled(job.client_id, job.job_seq)
             {
                 let client = self.clients.lock().get(&job.client_id).cloned();
                 if let Some(client) = client {
                     let coordinator = &self.search_coordinator;
-                    let cancel_check = || coordinator.is_cancelled(job.client_id, job.request_id);
+                    let cancel_check = || coordinator.is_job_cancelled(job.client_id, job.job_seq);
                     let resp =
                         self.pipeline
                             .search_indexed(&job.request, None, Some(&cancel_check));
                     if !self
                         .search_coordinator
-                        .is_cancelled(job.client_id, job.request_id)
+                        .is_job_cancelled(job.client_id, job.job_seq)
                     {
                         if let Some((v2_bytes, _truncated)) =
                             serialize_indexed_search_response_v2(&resp)
@@ -1189,13 +1203,7 @@ impl UiServer {
                 }
             }
 
-            {
-                let mut guard = self.search_coordinator.state.lock();
-                guard.active_count = guard.active_count.saturating_sub(1);
-                if guard.active_count == 0 {
-                    self.search_coordinator.drained_cv.notify_all();
-                }
-            }
+            self.search_coordinator.finish_job(job.job_seq);
         }
     }
 
@@ -1298,7 +1306,11 @@ impl UiServer {
         };
 
         let session_id = self.session_id.load(Ordering::Acquire) as u32;
-        let section_name = format!(r"Local\FastFiles.StorageSnapshot.{session_id}.{request_id}");
+        let seq = self.storage_snapshot_seq.fetch_add(1, Ordering::Relaxed);
+        let section_name = format!(
+            r"Local\FastFiles.StorageSnapshot.{session_id}.{}.{seq}",
+            self.instance_id
+        );
         let ready = if let Some(payload_bytes) = self
             .storage_snapshot_publisher
             .publish(&section_name, &payload)
@@ -1473,10 +1485,16 @@ mod tests {
             max_results: 16,
         };
 
-        assert!(coord.enqueue(1, make_req(10)).is_ok());
-        assert!(coord.enqueue(1, make_req(11)).is_ok());
-        assert!(coord.is_cancelled(1, 10));
-        assert!(!coord.is_cancelled(1, 11));
+        let job10 = coord.enqueue(1, make_req(10)).unwrap();
+        let job11 = coord.enqueue(1, make_req(11)).unwrap();
+        assert!(coord.is_job_cancelled(1, job10));
+        assert!(!coord.is_job_cancelled(1, job11));
+
+        // Reusing request_id = 10 after cancellation allocates a fresh active job_seq.
+        coord.cancel(1, 11);
+        assert!(coord.is_job_cancelled(1, job11));
+        let reused10 = coord.enqueue(1, make_req(10)).unwrap();
+        assert!(!coord.is_job_cancelled(1, reused10));
 
         for cid in 2..=8u64 {
             assert!(coord.enqueue(cid, make_req(1)).is_ok());

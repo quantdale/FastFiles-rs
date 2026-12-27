@@ -64,15 +64,15 @@ impl OwnedSid {
 }
 
 /// Self-contained, heap-owned absolute security descriptor whose DACL lives in
-/// `acl_buffer`. Both buffers are heap-pinned (`Box<[u8]>`) so moving
-/// `OwnedSecurityDescriptor` never invalidates the internal DACL pointer.
+/// `acl_buffer`. Both buffers are heap-pinned 8-byte-aligned (`Box<[u64]>`) so
+/// moving `OwnedSecurityDescriptor` never invalidates the internal DACL pointer.
 #[derive(Debug)]
 pub struct OwnedSecurityDescriptor {
-    descriptor_buffer: Box<[u8]>,
+    descriptor_buffer: Box<[u64]>,
     // Retained for the lifetime of `descriptor_buffer` because the absolute
     // SECURITY_DESCRIPTOR's DACL pointer references this heap buffer directly.
     #[allow(dead_code)]
-    acl_buffer: Box<[u8]>,
+    acl_buffer: Box<[u64]>,
 }
 
 impl OwnedSecurityDescriptor {
@@ -203,12 +203,21 @@ fn build_from_explicit_access(
         return None;
     }
 
-    // SAFETY: `raw_acl` points to a contiguous ACL of `acl_size` bytes.
-    let acl_slice = unsafe { std::slice::from_raw_parts(raw_acl as *const u8, acl_size) };
-    let acl_buffer: Box<[u8]> = acl_slice.to_vec().into_boxed_slice();
+    let acl_words = acl_size.div_ceil(size_of::<u64>());
+    let mut acl_vec = vec![0u64; acl_words];
+    // SAFETY: `raw_acl` points to `acl_size` valid bytes and `acl_vec` has
+    // `acl_words * 8 >= acl_size` writable bytes that do not overlap `raw_acl`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            raw_acl as *const u8,
+            acl_vec.as_mut_ptr() as *mut u8,
+            acl_size,
+        );
+    }
+    let acl_buffer: Box<[u64]> = acl_vec.into_boxed_slice();
 
-    let mut descriptor_buffer: Box<[u8]> =
-        vec![0u8; size_of::<SECURITY_DESCRIPTOR>()].into_boxed_slice();
+    let sd_words = size_of::<SECURITY_DESCRIPTOR>().div_ceil(size_of::<u64>());
+    let mut descriptor_buffer: Box<[u64]> = vec![0u64; sd_words].into_boxed_slice();
     let sd_ptr = descriptor_buffer.as_mut_ptr() as PSECURITY_DESCRIPTOR;
 
     // SAFETY: `sd_ptr` points to `SECURITY_DESCRIPTOR_MIN_LENGTH` bytes.

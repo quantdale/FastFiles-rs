@@ -24,7 +24,9 @@ use ff_ui_win32::native_chrome::{
 use ff_ui_win32::ui_style::{
     draw_rounded_rect, fill_rounded_rect, to_colorref, to_d2d_color, to_d2d_rect,
 };
-use ff_ui_win32::uia_bridge::{UiaNodeDescriptor, UiaNodeKey, UiaSurfaceNamespace};
+use ff_ui_win32::uia_bridge::{
+    UiaNodeDescriptor, UiaNodeKey, UiaNodeMutationKind, UiaSurfaceNamespace,
+};
 use ff_ui_win32::util::{
     from_wide_null, hwnd_to_window_id, to_wide, to_wide_null, window_id_to_hwnd,
 };
@@ -39,8 +41,7 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE,
-    FW_NORMAL, HDC, OUT_DEFAULT_PRECIS, PROOF_QUALITY, SetBkColor, SetBkMode, SetTextColor,
-    TRANSPARENT,
+    FW_NORMAL, HDC, OPAQUE, OUT_DEFAULT_PRECIS, PROOF_QUALITY, SetBkColor, SetBkMode, SetTextColor,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::{
@@ -53,15 +54,18 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, EN_CHANGE, EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL, ES_LEFT,
-    GetWindowTextLengthW, GetWindowTextW, HMENU, IsWindow, MoveWindow, SW_HIDE, SW_SHOW,
-    SendMessageW, SetWindowTextW, ShowWindow, WM_CHAR, WM_GETDLGCODE, WM_KEYDOWN, WM_SETFONT,
+    GetWindowTextLengthW, GetWindowTextW, HMENU, IsWindow, MoveWindow, PostMessageW, SW_HIDE,
+    SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow, WM_APP, WM_CHAR, WM_GETDLGCODE, WM_KEYDOWN,
+    WM_SETFONT,
 };
 use windows_core::{Interface, PCWSTR};
 
 use crate::shell::helpers::{
     K_GLYPH_FOLDER, K_GLYPH_GALLERY, K_GLYPH_HOME, K_GLYPH_STORAGE, K_GLYPH_THIS_PC, file_name_of,
-    format_size, format_with_commas, normalize_folder_path,
+    format_size, format_with_commas, normalize_folder_path, resolve_effective_theme,
 };
+
+pub const K_WM_APP_CHROME_EDIT_ACTION: u32 = WM_APP + 79;
 
 const K_ADDRESS_EDIT_ID: usize = 4101;
 const K_SEARCH_EDIT_ID: usize = 4102;
@@ -517,6 +521,14 @@ impl ExplorerChrome {
                     visible: false,
                 },
                 FilterChipSpec {
+                    label: "Archives",
+                    value: "archives",
+                    category: SearchChipCategory::Type,
+                    text_width_dip: 54.0,
+                    rect: RectF::default(),
+                    visible: false,
+                },
+                FilterChipSpec {
                     label: "> 10 MB",
                     value: ">10mb",
                     category: SearchChipCategory::Size,
@@ -746,7 +758,7 @@ impl ExplorerChrome {
         unsafe {
             let _ = SetTextColor(hdc, COLORREF(self.edit_text_color));
             let _ = SetBkColor(hdc, COLORREF(bg));
-            let _ = SetBkMode(hdc, TRANSPARENT);
+            let _ = SetBkMode(hdc, OPAQUE);
         }
         Some(brush.as_raw().0 as isize)
     }
@@ -910,9 +922,18 @@ impl ExplorerChrome {
 
     pub fn apply_theme(&mut self, dark: bool) {
         self.dark = dark;
-        let theme = ff_ui_core::ui_theme::get_ui_theme(dark);
-        let bg_active = composite_over(theme.input_active_bg, theme.mica_plate_opaque);
-        let bg_rest = composite_over(theme.control_fill, theme.mica_plate_opaque);
+        let high_contrast = system_high_contrast();
+        let theme = resolve_effective_theme(&ff_ui_core::ui_theme::get_ui_theme(dark));
+        let bg_active = if high_contrast {
+            theme.background
+        } else {
+            composite_over(theme.input_active_bg, theme.mica_plate_opaque)
+        };
+        let bg_rest = if high_contrast {
+            theme.background
+        } else {
+            composite_over(theme.control_fill, theme.mica_plate_opaque)
+        };
         self.edit_active_d2d = bg_active;
         self.edit_rest_d2d = bg_rest;
         self.edit_active_bg_color = to_colorref(bg_active).0;
@@ -930,7 +951,11 @@ impl ExplorerChrome {
         for raw in [self.address_edit, self.search_edit] {
             if raw != 0 {
                 let h = HWND(raw as *mut core::ffi::c_void);
-                apply_native_explorer_theme(h, dark, NativeExplorerTheme::Explorer);
+                apply_native_explorer_theme(
+                    h,
+                    dark && !high_contrast,
+                    NativeExplorerTheme::Explorer,
+                );
             }
         }
     }
@@ -1517,6 +1542,95 @@ impl ExplorerChrome {
         chrome_key
     }
 
+    /// Dispatches a COM UIA mutation targeting a Chrome tab or toolbar control.
+    pub fn handle_uia_action(
+        &mut self,
+        item_hash: u64,
+        tabs: &[ExplorerTabInfo],
+        kind: UiaNodeMutationKind,
+    ) -> bool {
+        if !matches!(
+            kind,
+            UiaNodeMutationKind::Invoke
+                | UiaNodeMutationKind::Select
+                | UiaNodeMutationKind::SetFocus
+        ) {
+            return false;
+        }
+        for (idx, tab) in tabs.iter().enumerate() {
+            if uia_hash_str(&format!("tab:{idx}:{}", tab.id)) == item_hash {
+                if let Some(ref cb) = self.callbacks.on_select_tab {
+                    cb(idx);
+                }
+                return true;
+            }
+        }
+        if item_hash == uia_hash_str("Chrome.NewTab") {
+            if let Some(ref cb) = self.callbacks.on_new_tab {
+                cb();
+            }
+            return true;
+        }
+        if item_hash == uia_hash_str("Chrome.Back") {
+            if self.can_back
+                && let Some(ref cb) = self.callbacks.on_back
+            {
+                cb();
+            }
+            return true;
+        }
+        if item_hash == uia_hash_str("Chrome.Forward") {
+            if self.can_forward
+                && let Some(ref cb) = self.callbacks.on_forward
+            {
+                cb();
+            }
+            return true;
+        }
+        if item_hash == uia_hash_str("Chrome.Up") {
+            if self.can_up
+                && let Some(ref cb) = self.callbacks.on_up
+            {
+                cb();
+            }
+            return true;
+        }
+        if item_hash == uia_hash_str("Chrome.Refresh") {
+            if let Some(ref cb) = self.callbacks.on_refresh {
+                cb();
+            }
+            return true;
+        }
+        if item_hash == uia_hash_str("Chrome.AddressBar") {
+            let p = self.last_current_path.clone();
+            self.focus_address_bar(&p);
+            return true;
+        }
+        if item_hash == uia_hash_str("Chrome.SearchBox") {
+            self.focus_search_box(true);
+            return true;
+        }
+        if item_hash == uia_hash_str("Chrome.Cmd.New") {
+            if let Some(ref cb) = self.callbacks.on_show_new_menu {
+                cb(self.dip_to_screen_point(self.cmd_new_rect.left, self.cmd_new_rect.bottom));
+            }
+            return true;
+        }
+        if item_hash == uia_hash_str("Chrome.Cmd.Details") {
+            if let Some(ref cb) = self.callbacks.on_toggle_inspector {
+                cb();
+            }
+            return true;
+        }
+        if item_hash == uia_hash_str("Chrome.Status.IndexBadge") {
+            if let Some(ref cb) = self.callbacks.on_index_badge_click {
+                cb();
+            }
+            return true;
+        }
+        false
+    }
+
     // =========================================================================
     // Private Layout, Subclassing & Rendering Helpers
     // =========================================================================
@@ -1531,50 +1645,59 @@ impl ExplorerChrome {
         if msg == WM_GETDLGCODE {
             return Some(LRESULT(DLGC_WANTALLKEYS_VAL));
         }
+        let send_wake = |state: &EditSubclassState, act: EditAction| {
+            let _ = state.action_tx.send(act);
+            if state.owner != 0 {
+                // SAFETY: Waking `WindowShell` message loop immediately so queued edit action runs.
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(state.owner as *mut core::ffi::c_void)),
+                        K_WM_APP_CHROME_EDIT_ACTION,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+        };
         if msg == WM_KEYDOWN {
             let vk = wparam.0 as u16;
+            if vk == b'A' as u16 {
+                // Ctrl+A select all inside address or search box
+                // SAFETY: `GetKeyState` queries sync modifier key state.
+                let ctrl = unsafe {
+                    (windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11) as u16 & 0x8000)
+                        != 0
+                };
+                if ctrl {
+                    // SAFETY: Selecting all text in `hwnd`.
+                    unsafe {
+                        let _ =
+                            SendMessageW(hwnd, EM_SETSEL_MSG, Some(WPARAM(0)), Some(LPARAM(-1)));
+                    }
+                    return Some(LRESULT(0));
+                }
+            }
             if state.is_address {
                 if vk == VK_RETURN.0 {
-                    let _ = state.action_tx.send(EditAction::CommitAddress);
+                    send_wake(state, EditAction::CommitAddress);
                     return Some(LRESULT(0));
                 }
                 if vk == VK_ESCAPE.0 || vk == VK_TAB.0 {
-                    let _ = state.action_tx.send(EditAction::CancelAddress);
+                    send_wake(state, EditAction::CancelAddress);
                     return Some(LRESULT(0));
                 }
             } else {
                 if vk == VK_RETURN.0 {
-                    let _ = state.action_tx.send(EditAction::SearchSubmit);
+                    send_wake(state, EditAction::SearchSubmit);
                     return Some(LRESULT(0));
                 }
                 if vk == VK_ESCAPE.0 {
-                    let _ = state.action_tx.send(EditAction::SearchEscape);
+                    send_wake(state, EditAction::SearchEscape);
                     return Some(LRESULT(0));
                 }
                 if vk == VK_DOWN.0 || vk == VK_UP.0 {
-                    let _ = state.action_tx.send(EditAction::SearchFocusResults);
+                    send_wake(state, EditAction::SearchFocusResults);
                     return Some(LRESULT(0));
-                }
-                if vk == b'A' as u16 {
-                    // Ctrl+A select all inside search box
-                    // SAFETY: `GetKeyState` queries async/sync modifier key state.
-                    let ctrl = unsafe {
-                        (windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11) as u16
-                            & 0x8000)
-                            != 0
-                    };
-                    if ctrl {
-                        // SAFETY: Selecting all text in `hwnd`.
-                        unsafe {
-                            let _ = SendMessageW(
-                                hwnd,
-                                EM_SETSEL_MSG,
-                                Some(WPARAM(0)),
-                                Some(LPARAM(-1)),
-                            );
-                        }
-                        return Some(LRESULT(0));
-                    }
                 }
             }
         }
@@ -1583,7 +1706,7 @@ impl ExplorerChrome {
         {
             return Some(LRESULT(0));
         }
-        let _ = (lparam, state.owner);
+        let _ = lparam;
         None
     }
 
@@ -1702,11 +1825,11 @@ impl ExplorerChrome {
         tabs: &[ExplorerTabInfo],
         maximized: bool,
     ) {
-        let w = tab_bar_rect.width();
+        let right = tab_bar_rect.right;
         let top = tab_bar_rect.top;
         let bottom = tab_bar_rect.bottom;
 
-        self.caption_close_rect = RectF::new(w - K_CAPTION_BUTTON_WIDTH, top, w, bottom);
+        self.caption_close_rect = RectF::new(right - K_CAPTION_BUTTON_WIDTH, top, right, bottom);
         self.caption_max_rect = RectF::new(
             self.caption_close_rect.left - K_CAPTION_BUTTON_WIDTH,
             top,
@@ -1722,7 +1845,7 @@ impl ExplorerChrome {
 
         let tab_top = top + if maximized { 2.0 } else { 8.0 };
         let avail_for_tabs = (self.caption_min_rect.left
-            - K_TAB_STRIP_LEFT_PAD
+            - (tab_bar_rect.left + K_TAB_STRIP_LEFT_PAD)
             - K_TAB_NEW_BUTTON_WIDTH
             - 8.0
             - K_TAB_DRAG_RESERVE)
@@ -1731,7 +1854,7 @@ impl ExplorerChrome {
         let tab_w = (avail_for_tabs / tab_count as f32).clamp(110.0, 224.0);
 
         self.tab_layouts.clear();
-        let mut cursor_x = K_TAB_STRIP_LEFT_PAD;
+        let mut cursor_x = tab_bar_rect.left + K_TAB_STRIP_LEFT_PAD;
         for _ in 0..tabs.len() {
             let rect = RectF::new(cursor_x, tab_top, cursor_x + tab_w, bottom);
             let close_rect = RectF::new(
@@ -2509,6 +2632,33 @@ impl ExplorerChrome {
                     layout.close_rect,
                     theme.text_secondary,
                 );
+            }
+        }
+
+        // Tab drag insertion indicator
+        if self.dragging_tab && !self.tab_layouts.is_empty() {
+            let ind_x = if self.drag_target_index <= self.drag_tab_index {
+                self.tab_layouts
+                    .get(self.drag_target_index)
+                    .map_or(tab_bar_rect.left + K_TAB_STRIP_LEFT_PAD, |l| {
+                        l.rect.left - 1.0
+                    })
+            } else {
+                self.tab_layouts
+                    .get(self.drag_target_index)
+                    .map_or(self.tab_strip_right_dip, |l| l.rect.right + 1.0)
+            };
+            if let Some(b) = renderer.solid_brush(to_d2d_color(theme.accent)) {
+                let ind_r = D2D_RECT_F {
+                    left: ind_x - 1.0,
+                    top: self.tab_strip_top_dip + 4.0,
+                    right: ind_x + 1.5,
+                    bottom: tab_bar_rect.bottom - 4.0,
+                };
+                // SAFETY: Drawing tab reorder insertion indicator line.
+                unsafe {
+                    ctx.FillRectangle(&ind_r, b);
+                }
             }
         }
 

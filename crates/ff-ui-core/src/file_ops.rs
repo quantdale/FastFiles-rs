@@ -621,6 +621,7 @@ pub struct UndoRedoReconciler {
     pub undo: OperationHistory,
     pub redo: OperationHistory,
     pending_undos: BTreeMap<u64, ReversibleOperation>,
+    pending_redos: BTreeMap<u64, ReversibleOperation>,
     next_token: u64,
 }
 
@@ -630,37 +631,62 @@ impl UndoRedoReconciler {
         Self::default()
     }
 
+    #[must_use]
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    #[must_use]
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
     pub fn record_completed_normal(&mut self, operation: ReversibleOperation) {
         self.redo = OperationHistory::new();
         self.undo.push(operation);
     }
 
-    pub fn begin_undo(&mut self) -> Option<(u64, ReversibleOperation)> {
-        let op = self.undo.pop()?;
+    fn alloc_token(&mut self) -> u64 {
         self.next_token = self.next_token.wrapping_add(1);
         if self.next_token == 0 {
             self.next_token = 1;
         }
-        let token = self.next_token;
+        self.next_token
+    }
+
+    pub fn begin_undo(&mut self) -> Option<(u64, ReversibleOperation)> {
+        let op = self.undo.pop()?;
+        let token = self.alloc_token();
         self.pending_undos.insert(token, op.clone());
         Some((token, op))
     }
 
-    /// Reconciles an outstanding undo token on terminal completion.
-    pub fn reconcile_terminal(
-        &mut self,
-        undo_token: u64,
-        completed_without_failures: bool,
-    ) -> bool {
-        let Some(op) = self.pending_undos.remove(&undo_token) else {
-            return false;
-        };
-        if completed_without_failures {
-            self.redo.push(op);
-        } else {
-            self.undo.push(op);
+    pub fn begin_redo(&mut self) -> Option<(u64, ReversibleOperation)> {
+        let op = self.redo.pop()?;
+        let token = self.alloc_token();
+        self.pending_redos.insert(token, op.clone());
+        Some((token, op))
+    }
+
+    /// Reconciles an outstanding undo or redo token on terminal completion.
+    pub fn reconcile_terminal(&mut self, token: u64, completed_without_failures: bool) -> bool {
+        if let Some(op) = self.pending_undos.remove(&token) {
+            if completed_without_failures {
+                self.redo.push(op);
+            } else {
+                self.undo.push(op);
+            }
+            return true;
         }
-        true
+        if let Some(op) = self.pending_redos.remove(&token) {
+            if completed_without_failures {
+                self.undo.push(op);
+            } else {
+                self.redo.push(op);
+            }
+            return true;
+        }
+        false
     }
 }
 
@@ -840,6 +866,7 @@ mod mini_regex {
             items: Vec<ClassItem>,
         },
         Group(usize, Vec<Vec<Node>>),
+        NonCapturing(Vec<Vec<Node>>),
         AnchorStart,
         AnchorEnd,
     }
@@ -932,17 +959,22 @@ mod mini_regex {
                 '$' => Ok(Atom::AnchorEnd),
                 '*' | '+' | '?' | '{' => Err(()),
                 '(' => {
-                    self.group_count += 1;
-                    let idx = self.group_count;
-                    // Support non-capturing (?:...) gracefully
                     if self.chars.get(self.pos..self.pos + 2) == Some(&['?', ':']) {
                         self.pos += 2;
+                        let inner = self.parse_alternation(true)?;
+                        if self.next() != Some(')') {
+                            return Err(());
+                        }
+                        Ok(Atom::NonCapturing(inner))
+                    } else {
+                        self.group_count += 1;
+                        let idx = self.group_count;
+                        let inner = self.parse_alternation(true)?;
+                        if self.next() != Some(')') {
+                            return Err(());
+                        }
+                        Ok(Atom::Group(idx, inner))
                     }
-                    let inner = self.parse_alternation(true)?;
-                    if self.next() != Some(')') {
-                        return Err(());
-                    }
-                    Ok(Atom::Group(idx, inner))
                 }
                 '[' => self.parse_class(),
                 '\\' => {
@@ -1311,6 +1343,9 @@ mod mini_regex {
                         caps[*idx] = Some((pos, end));
                     }
                     Some(end)
+                }
+                Atom::NonCapturing(branches) => {
+                    self.match_branches(branches, chars, pos, caps, budget)
                 }
             }
         }
@@ -1707,9 +1742,26 @@ mod tests {
         assert_eq!(rec.undo.len(), 1);
         assert!(rec.redo.is_empty());
 
+        assert!(rec.can_undo());
+        assert!(!rec.can_redo());
         let (tok2, _) = rec.begin_undo().unwrap();
         assert!(rec.reconcile_terminal(tok2, true));
         assert!(rec.undo.is_empty());
         assert_eq!(rec.redo.len(), 1);
+        assert!(!rec.can_undo());
+        assert!(rec.can_redo());
+
+        // Redo failure restores back onto redo stack.
+        let (rtok1, _) = rec.begin_redo().unwrap();
+        assert!(!rec.can_redo());
+        assert!(rec.reconcile_terminal(rtok1, false));
+        assert!(rec.can_redo());
+        assert!(!rec.can_undo());
+
+        // Redo success moves back onto undo stack.
+        let (rtok2, _) = rec.begin_redo().unwrap();
+        assert!(rec.reconcile_terminal(rtok2, true));
+        assert!(rec.can_undo());
+        assert!(!rec.can_redo());
     }
 }

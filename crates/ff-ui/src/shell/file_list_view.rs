@@ -20,7 +20,9 @@ use ff_ui_win32::guards::{OwnedHbrush, OwnedHfont, SubclassGuard};
 use ff_ui_win32::ui_style::{
     draw_rounded_rect, fill_rounded_rect, to_colorref, to_d2d_color, to_d2d_rect,
 };
-use ff_ui_win32::uia_bridge::{UiaNodeDescriptor, UiaNodeKey, UiaSurfaceNamespace};
+use ff_ui_win32::uia_bridge::{
+    UiaActionBinding, UiaNodeDescriptor, UiaNodeKey, UiaSurfaceNamespace,
+};
 use ff_ui_win32::util::{from_wide_null, to_wide, to_wide_null};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -42,8 +44,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::Accessibility::{
-    ExpandCollapseState_Collapsed, ExpandCollapseState_LeafNode, UIA_ListControlTypeId,
-    UIA_ListItemControlTypeId,
+    ExpandCollapseState_Collapsed, ExpandCollapseState_LeafNode, UIA_ButtonControlTypeId,
+    UIA_ListControlTypeId, UIA_ListItemControlTypeId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SetFocus, VK_BACK, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN,
@@ -52,10 +54,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, ES_AUTOHSCROLL, ES_CENTER, ES_LEFT, GetWindowTextLengthW,
     GetWindowTextW, HCURSOR, HMENU, IDC_ARROW, IDC_SIZEWE, IsWindow, LoadCursorW, MoveWindow,
-    SW_SHOW, SendMessageW, ShowWindow, WM_CHAR, WM_GETDLGCODE, WM_KEYDOWN, WM_KILLFOCUS,
-    WM_SETFONT, WS_BORDER, WS_CHILD, WS_VISIBLE,
+    PostMessageW, SW_SHOW, SendMessageW, ShowWindow, WM_APP, WM_CHAR, WM_GETDLGCODE, WM_KEYDOWN,
+    WM_KILLFOCUS, WM_SETFONT, WS_BORDER, WS_CHILD, WS_VISIBLE,
 };
 use windows_core::{HSTRING, Interface, PCWSTR};
+
+pub const K_WM_APP_RENAME_EDIT_ACTION: u32 = WM_APP + 80;
 
 use crate::shell::explorer_chrome::ScreenPoint;
 use crate::shell::helpers::{
@@ -121,7 +125,9 @@ enum RenameEditAction {
 
 #[derive(Clone)]
 struct RenameSubclassState {
+    owner_hwnd: isize,
     action_tx: std::sync::mpsc::Sender<RenameEditAction>,
+    handled: bool,
 }
 
 /// Callbacks emitted by [`FileListView`] to [`WindowShell`].
@@ -659,6 +665,63 @@ impl FileListView {
         }
     }
 
+    pub fn add_to_selection(&mut self, index: usize) {
+        if index < self.items.len() {
+            self.selected.insert(index);
+            if self.anchor_index.is_none() {
+                self.anchor_index = Some(index);
+            }
+            self.focused_index = Some(index);
+            self.notify_selection_changed();
+        }
+    }
+
+    pub fn remove_from_selection(&mut self, index: usize) {
+        if self.selected.remove(&index) {
+            if self.focused_index == Some(index) {
+                self.focused_index = self.selected.iter().next().copied();
+            }
+            self.notify_selection_changed();
+        }
+    }
+
+    pub fn set_focus_index(&mut self, index: usize) {
+        if index < self.items.len() {
+            self.focused_index = Some(index);
+            self.ensure_index_visible(index);
+        }
+    }
+
+    pub fn invoke_index(&mut self, index: usize) {
+        if let Some(item) = self.items.get(index).cloned() {
+            self.select_index(index, true);
+            if let Some(ref cb) = self.callbacks.on_activate_item {
+                cb(&item);
+            }
+        }
+    }
+
+    pub fn sort_by_column_index(&mut self, col_idx: usize) {
+        let field = sort_field_for_details_col(col_idx);
+        let asc = if self.sort_field == field {
+            !self.sort_ascending
+        } else {
+            true
+        };
+        self.sort_field = field;
+        self.sort_ascending = asc;
+        if let Some(ref cb) = self.callbacks.on_sort_changed {
+            cb(field, asc);
+        }
+    }
+
+    #[must_use]
+    pub fn index_for_uia_identity(&self, item_hash: u64) -> Option<usize> {
+        self.items.iter().position(|item| {
+            uia_item_identity_hash(item.volume_row_id, item.frn, 0, &item.full_path) == item_hash
+        })
+    }
+
     pub fn select_all(&mut self) {
         select_all_items(
             &mut self.selected,
@@ -936,7 +999,11 @@ impl FileListView {
         self._rename_subclass = SubclassGuard::attach(
             hwnd,
             K_RENAME_SUBCLASS_ID,
-            RenameSubclassState { action_tx: tx },
+            RenameSubclassState {
+                owner_hwnd: self.parent_hwnd,
+                action_tx: tx,
+                handled: false,
+            },
             Self::rename_subclass_proc,
         );
 
@@ -1173,6 +1240,7 @@ impl FileListView {
             let dy = y - self.drag_start_y;
             if dx * dx + dy * dy >= K_DRAG_THRESHOLD_DIP * K_DRAG_THRESHOLD_DIP {
                 self.pending_drag = false;
+                self.deferred_collapse_index = None;
                 let paths = self.selected_paths();
                 if !paths.is_empty()
                     && let Some(ref cb) = self.callbacks.on_start_drag
@@ -1191,6 +1259,7 @@ impl FileListView {
                 if dx * dx + dy * dy >= K_MARQUEE_THRESHOLD_DIP * K_MARQUEE_THRESHOLD_DIP {
                     self.marquee_active = true;
                     self.marquee_pending = false;
+                    self.deferred_collapse_index = None;
                 }
             }
             if self.marquee_active {
@@ -1226,6 +1295,23 @@ impl FileListView {
         };
         if next_idx != self.hovered_index {
             self.hovered_index = next_idx;
+            dirty = true;
+        }
+
+        let mut next_cb = false;
+        let mut next_hdr_cb = false;
+        if self.display_mode == FileDisplayMode::Details && self.show_checkboxes && !sb_hov {
+            let cols = self.compute_details_columns(bounds);
+            let hcb = self.compute_header_checkbox_rect(bounds, &cols);
+            next_hdr_cb = hcb.contains(x, y);
+            if let Some(idx) = next_idx {
+                let r = self.get_item_rect(idx, bounds);
+                next_cb = self.compute_checkbox_rect(&r, &cols).contains(x, y);
+            }
+        }
+        if next_cb != self.hovered_checkbox || next_hdr_cb != self.hovered_header_checkbox {
+            self.hovered_checkbox = next_cb;
+            self.hovered_header_checkbox = next_hdr_cb;
             dirty = true;
         }
 
@@ -1588,20 +1674,47 @@ impl FileListView {
             self.type_ahead_buffer.clear();
         }
         self.type_ahead_timestamp_ms = now;
-        for lc in ch.to_lowercase() {
-            self.type_ahead_buffer.push(lc);
+
+        let lower: String = ch.to_lowercase().collect();
+        let single_char_repeat =
+            !self.type_ahead_buffer.is_empty() && self.type_ahead_buffer == lower;
+        if !single_char_repeat {
+            self.type_ahead_buffer.push_str(&lower);
         }
 
-        let start = self.focused_index.map_or(0, |i| (i + 1) % self.items.len());
-        let needle = self.type_ahead_buffer.clone();
+        let start = if self.type_ahead_buffer.chars().count() == 1 {
+            self.focused_index.map_or(0, |i| (i + 1) % self.items.len())
+        } else {
+            0
+        };
         for offset in 0..self.items.len() {
             let idx = (start + offset) % self.items.len();
-            if self.items[idx].name.to_lowercase().starts_with(&needle) {
+            if self.items[idx]
+                .name
+                .to_lowercase()
+                .starts_with(&self.type_ahead_buffer)
+            {
                 self.select_index(idx, true);
                 return true;
             }
         }
-        false
+        // Multi-char miss: reset to the newly typed character and retry from next item, repainting on miss.
+        if !single_char_repeat && self.type_ahead_buffer != lower {
+            self.type_ahead_buffer = lower;
+            let next_start = self.focused_index.map_or(0, |i| (i + 1) % self.items.len());
+            for offset in 0..self.items.len() {
+                let idx = (next_start + offset) % self.items.len();
+                if self.items[idx]
+                    .name
+                    .to_lowercase()
+                    .starts_with(&self.type_ahead_buffer)
+                {
+                    self.select_index(idx, true);
+                    return true;
+                }
+            }
+        }
+        true
     }
 
     #[must_use]
@@ -1660,6 +1773,7 @@ impl FileListView {
     pub fn collect_uia_nodes(
         &self,
         root_key: UiaNodeKey,
+        pane_idx: i32,
         container_path: &str,
         out_nodes: &mut Vec<UiaNodeDescriptor>,
     ) -> UiaNodeKey {
@@ -1671,7 +1785,37 @@ impl FileListView {
             container_path
         });
         let list_key = UiaNodeKey::new(UiaSurfaceNamespace::Browse, scope, 0);
-        let mut children = Vec::with_capacity(self.items.len());
+        let mut children = Vec::with_capacity(self.items.len() + 5);
+
+        if self.display_mode == FileDisplayMode::Details {
+            let cols = self.compute_details_columns(self.last_bounds);
+            let hdr_names = ["Name", "Date modified", "Type", "Size", "Path"];
+            for (col_idx, name) in hdr_names.iter().enumerate().take(cols.visible_count) {
+                let col_hash = uia_hash_str(&format!("header:{col_idx}"));
+                let col_key = UiaNodeKey::new(UiaSurfaceNamespace::Browse, scope, col_hash);
+                children.push(col_key);
+                out_nodes.push(UiaNodeDescriptor {
+                    key: col_key,
+                    control_type: UIA_ButtonControlTypeId.0,
+                    name: (*name).to_owned(),
+                    automation_id: format!("FileList.Header.{col_idx}"),
+                    bounds_dip: RectF::new(
+                        cols.left[col_idx],
+                        self.last_bounds.top,
+                        cols.right[col_idx],
+                        self.list_top(self.last_bounds),
+                    ),
+                    supports_invoke: true,
+                    parent: Some(list_key),
+                    action_binding: UiaActionBinding::ListHeader {
+                        index: col_idx,
+                        identity: col_hash,
+                    },
+                    ..Default::default()
+                });
+            }
+        }
+
         for (idx, item) in self.items.iter().enumerate() {
             let item_hash =
                 uia_item_identity_hash(item.volume_row_id, item.frn, 0, &item.full_path);
@@ -1705,6 +1849,20 @@ impl FileListView {
                     ExpandCollapseState_LeafNode
                 },
                 parent: Some(list_key),
+                action_binding: if self.search_mode {
+                    UiaActionBinding::SearchItem {
+                        index: idx,
+                        identity: item_hash,
+                    }
+                } else {
+                    UiaActionBinding::Browse {
+                        pane: pane_idx,
+                        column: 0,
+                        row: idx as i32,
+                        path_hash: scope,
+                        item_hash,
+                    }
+                },
                 ..Default::default()
             });
         }
@@ -2891,17 +3049,36 @@ impl FileListView {
         _lparam: LPARAM,
         state: &mut RenameSubclassState,
     ) -> Option<LRESULT> {
+        let send_wake = |state: &mut RenameSubclassState, act: RenameEditAction| {
+            state.handled = true;
+            let _ = state.action_tx.send(act);
+            if state.owner_hwnd != 0 {
+                // SAFETY: Waking `WindowShell` message loop immediately so queued rename action runs.
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(state.owner_hwnd as *mut core::ffi::c_void)),
+                        K_WM_APP_RENAME_EDIT_ACTION,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+        };
         if msg == WM_GETDLGCODE {
             return Some(LRESULT(DLGC_WANTALLKEYS_VAL));
         }
         if msg == WM_KEYDOWN {
             let vk = wparam.0 as u16;
             if vk == VK_RETURN.0 {
-                let _ = state.action_tx.send(RenameEditAction::Commit);
+                if !state.handled {
+                    send_wake(state, RenameEditAction::Commit);
+                }
                 return Some(LRESULT(0));
             }
             if vk == VK_ESCAPE.0 {
-                let _ = state.action_tx.send(RenameEditAction::Cancel);
+                if !state.handled {
+                    send_wake(state, RenameEditAction::Cancel);
+                }
                 return Some(LRESULT(0));
             }
         }
@@ -2910,8 +3087,8 @@ impl FileListView {
         {
             return Some(LRESULT(0));
         }
-        if msg == WM_KILLFOCUS {
-            let _ = state.action_tx.send(RenameEditAction::Cancel);
+        if msg == WM_KILLFOCUS && !state.handled {
+            send_wake(state, RenameEditAction::Cancel);
         }
         None
     }

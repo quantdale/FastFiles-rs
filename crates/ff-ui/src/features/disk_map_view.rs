@@ -4,7 +4,9 @@
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use ff_protocol::windows_path::windows_path_equal;
 use ff_ui_core::seams::storage_percentage::compute_storage_percentage;
@@ -21,13 +23,14 @@ use ff_ui_win32::ui_style::{
     draw_rounded_rect, draw_text_at, draw_text_centered, fill_rounded_rect, to_d2d_color,
     to_d2d_rect,
 };
+use parking_lot::{Condvar, Mutex};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Direct2D::{
     D2D1_CAP_STYLE_FLAT, D2D1_DASH_STYLE_DASH, D2D1_INTERPOLATION_MODE_LINEAR,
     D2D1_STROKE_STYLE_PROPERTIES, ID2D1Bitmap1, ID2D1Brush, ID2D1DeviceContext, ID2D1Factory,
     ID2D1Factory1, ID2D1StrokeStyle,
 };
-use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::Graphics::Gdi::{ClientToScreen, InvalidateRect};
 use windows_core::Interface;
 
 use crate::shell_bridge::{
@@ -246,10 +249,19 @@ struct TreeColLayout {
     on_disk: RectF,
 }
 
+struct DebounceState {
+    deadline: Option<Instant>,
+    stop: bool,
+    callbacks: Option<Arc<DiskMapCallbacks>>,
+}
+
 /// Direct2D Cushion Treemap + synchronized Folder Tree + File Types Legend view.
 pub struct DiskMapView {
-    callbacks: Option<DiskMapCallbacks>,
+    callbacks: Option<Arc<DiskMapCallbacks>>,
     owner_hwnd: BridgeHwnd,
+    owner_hwnd_raw: Arc<AtomicIsize>,
+    debounce_sync: Arc<(Mutex<DebounceState>, Condvar)>,
+    debounce_worker: Option<JoinHandle<()>>,
     last_dpi_scale: f32,
     last_dark_theme: bool,
 
@@ -335,6 +347,16 @@ impl DiskMapView {
         Self {
             callbacks: None,
             owner_hwnd: BridgeHwnd(0),
+            owner_hwnd_raw: Arc::new(AtomicIsize::new(0)),
+            debounce_sync: Arc::new((
+                Mutex::new(DebounceState {
+                    deadline: None,
+                    stop: false,
+                    callbacks: None,
+                }),
+                Condvar::new(),
+            )),
+            debounce_worker: None,
             last_dpi_scale: 1.0,
             last_dark_theme: true,
             scope_path: String::new(),
@@ -479,16 +501,19 @@ impl DiskMapView {
             if self.pending_resize_dim != Some((px_w, px_h)) {
                 self.pending_resize_dim = Some((px_w, px_h));
                 self.last_resize_at = Some(Instant::now());
+                self.arm_resize_debounce_wake();
                 return false;
             }
             if let Some(t) = self.last_resize_at
                 && t.elapsed().as_millis() < K_RESIZE_DEBOUNCE_MS
             {
+                self.arm_resize_debounce_wake();
                 return false;
             }
         }
 
         self.pending_resize_dim = None;
+        self.clear_resize_debounce_wake();
         let opts = TreemapLayoutOptions {
             width: px_w as f32,
             height: px_h as f32,
@@ -557,6 +582,56 @@ impl DiskMapView {
             // SAFETY: Creating device-independent dashed stroke style on `ID2D1Factory`.
             self.dashed_stroke = unsafe { base_factory.CreateStrokeStyle(&props, None).ok() };
         }
+    }
+
+    fn arm_resize_debounce_wake(&mut self) {
+        if self.debounce_worker.is_none() {
+            let sync = Arc::clone(&self.debounce_sync);
+            let hwnd_raw = Arc::clone(&self.owner_hwnd_raw);
+            self.debounce_worker = Some(thread::spawn(move || {
+                let (lock, cv) = &*sync;
+                loop {
+                    let mut st = lock.lock();
+                    if st.stop {
+                        break;
+                    }
+                    let Some(deadline) = st.deadline else {
+                        cv.wait(&mut st);
+                        continue;
+                    };
+                    let now = Instant::now();
+                    if now < deadline {
+                        let _ = cv.wait_until(&mut st, deadline);
+                        continue;
+                    }
+                    st.deadline = None;
+                    let cb = st.callbacks.clone();
+                    drop(st);
+                    if let Some(cb) = cb {
+                        (cb.on_request_repaint)();
+                    } else {
+                        let raw = hwnd_raw.load(Ordering::Acquire);
+                        if raw != 0 {
+                            let hwnd = HWND(raw as *mut c_void);
+                            // SAFETY: `InvalidateRect` safely posts repaint request to `owner_hwnd`.
+                            unsafe {
+                                let _ = InvalidateRect(Some(hwnd), None, false);
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+        let (lock, cv) = &*self.debounce_sync;
+        let mut st = lock.lock();
+        st.deadline = Some(Instant::now() + Duration::from_millis(105));
+        st.callbacks = self.callbacks.clone();
+        cv.notify_one();
+    }
+
+    fn clear_resize_debounce_wake(&self) {
+        let (lock, _) = &*self.debounce_sync;
+        lock.lock().deadline = None;
     }
 
     fn notify_repaint(&self) {
@@ -1267,10 +1342,22 @@ impl DiskMapView {
             .solid_brush(to_d2d_color(theme.text_secondary))
             .and_then(|b| b.cast::<ID2D1Brush>().ok())
         {
+            let sort_arrow = if self.sort_asc {
+                " \u{25B2}"
+            } else {
+                " \u{25BC}"
+            };
+            let hdr_label = |base: &str, col: TreeSortColumn| -> String {
+                if self.sort_col == col {
+                    format!("{base}{sort_arrow}")
+                } else {
+                    base.to_owned()
+                }
+            };
             draw_text_at(
                 ctx,
                 &caption_fmt,
-                "Name",
+                &hdr_label("Name", TreeSortColumn::Name),
                 cols.name.left + 8.0,
                 cols.name.top,
                 cols.name.bottom,
@@ -1279,7 +1366,7 @@ impl DiskMapView {
             draw_text_at(
                 ctx,
                 &caption_fmt,
-                "% Parent",
+                &hdr_label("% Parent", TreeSortColumn::PercentOfParent),
                 cols.percent.left + 4.0,
                 cols.percent.top,
                 cols.percent.bottom,
@@ -1288,7 +1375,7 @@ impl DiskMapView {
             draw_text_at(
                 ctx,
                 &caption_fmt,
-                "Size",
+                &hdr_label("Size", TreeSortColumn::Size),
                 cols.size.left + 4.0,
                 cols.size.top,
                 cols.size.bottom,
@@ -1298,7 +1385,7 @@ impl DiskMapView {
                 draw_text_at(
                     ctx,
                     &caption_fmt,
-                    "On Disk",
+                    &hdr_label("On Disk", TreeSortColumn::OnDisk),
                     cols.on_disk.left + 4.0,
                     cols.on_disk.top,
                     cols.on_disk.bottom,
@@ -1587,21 +1674,30 @@ impl DiskMapView {
         }
 
         // 120 FPS vector selection/hover overlay + dashed parent outline + tooltip card.
-        if self.selected_node_idx != u32::MAX
-            && let Some(tile) = self
+        if self.selected_node_idx != u32::MAX {
+            let selected_rect = self
                 .treemap
                 .leaf_tiles()
                 .iter()
                 .find(|t| t.node_idx == self.selected_node_idx)
-        {
-            let dip_r = self.map_treemap_rect_to_dip(tile.rect);
-            if let Some(sb) = renderer
-                .solid_brush(to_d2d_color(theme.accent))
-                .and_then(|b| b.cast::<ID2D1Brush>().ok())
-            {
-                // SAFETY: Drawing selected node accent outline.
-                unsafe {
-                    ctx.DrawRectangle(&to_d2d_rect(dip_r), &sb, 2.0, None);
+                .map(|t| t.rect)
+                .or_else(|| {
+                    self.treemap
+                        .folder_regions()
+                        .iter()
+                        .find(|f| f.node_idx == self.selected_node_idx)
+                        .map(|f| f.rect)
+                });
+            if let Some(sel_rect) = selected_rect {
+                let dip_r = self.map_treemap_rect_to_dip(sel_rect);
+                if let Some(sb) = renderer
+                    .solid_brush(to_d2d_color(theme.accent))
+                    .and_then(|b| b.cast::<ID2D1Brush>().ok())
+                {
+                    // SAFETY: Drawing selected node (file or folder) accent outline.
+                    unsafe {
+                        ctx.DrawRectangle(&to_d2d_rect(dip_r), &sb, 2.0, None);
+                    }
                 }
             }
         }
@@ -1711,13 +1807,33 @@ impl DiskMapView {
     }
 }
 
+impl Drop for DiskMapView {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.debounce_sync;
+        {
+            let mut st = lock.lock();
+            st.stop = true;
+            st.deadline = None;
+            st.callbacks = None;
+            cv.notify_all();
+        }
+        if let Some(handle) = self.debounce_worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 impl DiskMapHost for DiskMapView {
     fn set_callbacks(&mut self, callbacks: DiskMapCallbacks) {
-        self.callbacks = Some(callbacks);
+        let arc_cb = Arc::new(callbacks);
+        let (lock, _) = &*self.debounce_sync;
+        lock.lock().callbacks = Some(Arc::clone(&arc_cb));
+        self.callbacks = Some(arc_cb);
     }
 
     fn set_owner_hwnd(&mut self, hwnd: BridgeHwnd) {
         self.owner_hwnd = hwnd;
+        self.owner_hwnd_raw.store(hwnd.0, Ordering::Release);
     }
 
     fn set_scope_path(&mut self, scope_path: &str) {
@@ -1812,8 +1928,20 @@ impl DiskMapHost for DiskMapView {
     }
 
     fn zoom_in(&mut self) -> bool {
-        let idx = self.selected_node_idx;
-        self.zoom_to_node(idx)
+        let Some(tree) = self.tree.as_ref() else {
+            return false;
+        };
+        if (self.selected_node_idx as usize) >= tree.nodes.len() {
+            return false;
+        }
+        let mut target = self.selected_node_idx;
+        if !tree.nodes[target as usize].is_dir() {
+            target = tree.nodes[target as usize].parent_idx;
+        }
+        if target == u32::MAX || target == self.zoom_root_idx {
+            return false;
+        }
+        self.zoom_to_node(target)
     }
 
     fn zoom_out(&mut self) -> bool {
@@ -1858,6 +1986,8 @@ impl DiskMapHost for DiskMapView {
     }
 
     fn clear_device_resources(&mut self) {
+        self.clear_resize_debounce_wake();
+        self.pending_resize_dim = None;
         self.treemap_bitmap = None;
         self.baked_key = TreemapBakeKey::default();
         self.dashed_stroke = None;
@@ -1991,6 +2121,31 @@ impl DiskMapHost for DiskMapView {
         {
             let _ = self.zoom_to_node(seg.node_idx);
             return true;
+        }
+        if self.tree_header_rect.contains(x_dip, y_dip) {
+            let cols = self.compute_tree_columns();
+            let clicked_col = if cols.show_on_disk && cols.on_disk.contains(x_dip, y_dip) {
+                Some(TreeSortColumn::OnDisk)
+            } else if cols.size.contains(x_dip, y_dip) {
+                Some(TreeSortColumn::Size)
+            } else if cols.percent.contains(x_dip, y_dip) {
+                Some(TreeSortColumn::PercentOfParent)
+            } else if cols.name.contains(x_dip, y_dip) {
+                Some(TreeSortColumn::Name)
+            } else {
+                None
+            };
+            if let Some(col) = clicked_col {
+                if self.sort_col == col {
+                    self.sort_asc = !self.sort_asc;
+                } else {
+                    self.sort_col = col;
+                    self.sort_asc = col == TreeSortColumn::Name;
+                }
+                self.tree_rows_dirty = true;
+                self.notify_repaint();
+                return true;
+            }
         }
         if let Some(row_idx) = self.hovered_tree_row
             && let Some(row) = self.visible_rows.get(row_idx).copied()

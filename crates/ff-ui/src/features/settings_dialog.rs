@@ -41,13 +41,13 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
-    LIST_VIEW_ITEM_STATE_FLAGS, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCOLUMNW, LVIF_TEXT,
-    LVITEMW, LVM_DELETEALLITEMS, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW, LVM_INSERTITEMW,
-    LVM_SETBKCOLOR, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMSTATE,
-    LVM_SETITEMTEXTW, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, LVNI_SELECTED, LVS_EX_CHECKBOXES,
-    LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL, NMHDR, NMLISTVIEW,
-    TCIF_TEXT, TCITEMW, TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL, TCN_SELCHANGE, WC_LISTVIEWW,
-    WC_TABCONTROLW,
+    LIST_VIEW_ITEM_STATE_FLAGS, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCOLUMNW,
+    LVIF_STATE, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW,
+    LVM_INSERTITEMW, LVM_SETBKCOLOR, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE,
+    LVM_SETITEMSTATE, LVM_SETITEMTEXTW, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, LVNI_SELECTED,
+    LVS_EX_CHECKBOXES, LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL, NMHDR,
+    NMITEMACTIVATE, NMLISTVIEW, NMLVKEYDOWN, TCIF_TEXT, TCITEMW, TCM_GETCURSEL, TCM_INSERTITEMW,
+    TCM_SETCURSEL, TCN_SELCHANGE, WC_LISTVIEWW, WC_TABCONTROLW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_F2, VK_MENU, VK_RETURN, VK_SHIFT,
@@ -61,18 +61,25 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DeferWindowPos, DestroyWindow, ES_AUTOHSCROLL, ES_NUMBER,
     EndDeferWindowPos, GWLP_USERDATA, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
     GetWindowTextW, HMENU, IDC_ARROW, IDCANCEL, IDOK, IDYES, IsWindow, IsWindowVisible,
-    LoadCursorW, MB_ICONWARNING, MB_OK, MB_YESNO, MessageBoxW, RegisterClassExW, SW_HIDE, SW_SHOW,
-    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
-    WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLORDLG, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
-    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_KILLFOCUS, WM_NCCREATE, WM_NOTIFY,
-    WM_SETFONT, WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_THEMECHANGED, WNDCLASSEXW, WS_BORDER,
-    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_TABSTOP,
-    WS_VISIBLE,
+    LoadCursorW, MB_ICONWARNING, MB_OK, MB_YESNO, MessageBoxW, PostMessageW, RegisterClassExW,
+    SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLORDLG,
+    WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN,
+    WM_KILLFOCUS, WM_NCCREATE, WM_NOTIFY, WM_SETFONT, WM_SETTINGCHANGE, WM_SYSKEYDOWN,
+    WM_THEMECHANGED, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
+    WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 use windows_core::PCWSTR;
 
 const K_NM_DBLCLK: u32 = (-3i32) as u32;
+const K_LVN_ITEMCHANGED: u32 = (-101i32) as u32;
+const K_LVN_KEYDOWN: u32 = (-155i32) as u32;
+const K_LVM_GETSUBITEMRECT: u32 = 0x1038;
+const K_WM_GETDLGCODE: u32 = 0x0087;
+const K_DLGC_WANTALLKEYS: isize = 0x0004;
+const K_WM_FINISH_CATEGORY_EDIT: u32 = WM_APP + 101;
+const K_WM_FINISH_SHORTCUT_EDIT: u32 = WM_APP + 102;
 
 fn write_bytes_atomically(path: &std::path::Path, bytes: &[u8]) -> bool {
     use std::io::Write;
@@ -365,6 +372,7 @@ struct SettingsInner {
     volumes: Vec<VolumeToggle>,
     volume_status_flags: BTreeMap<u8, u8>,
     volume_status_received: bool,
+    updating_volume_list: bool,
 
     // Storage page
     category_list: HWND,
@@ -373,7 +381,7 @@ struct SettingsInner {
     category_edit: HWND,
     category_edit_row: Option<usize>,
     category_edit_col: usize,
-    category_subclass: Option<SubclassGuard<Arc<Mutex<Option<InlineEditAction>>>>>,
+    category_subclass: Option<SubclassGuard<InlineEditSubState>>,
     category_pending: Arc<Mutex<Option<InlineEditAction>>>,
 
     // Shortcuts page
@@ -382,10 +390,16 @@ struct SettingsInner {
     shortcut_edit: HWND,
     shortcut_edit_row: Option<usize>,
     shortcut_row_command_ids: Vec<String>,
-    shortcut_subclass: Option<SubclassGuard<Arc<Mutex<Option<InlineEditAction>>>>>,
+    shortcut_subclass: Option<SubclassGuard<InlineEditSubState>>,
     shortcut_pending: Arc<Mutex<Option<InlineEditAction>>>,
 
     alive: Arc<AtomicBool>,
+}
+
+struct InlineEditSubState {
+    dialog: HWND,
+    finish_msg: u32,
+    pending: Arc<Mutex<Option<InlineEditAction>>>,
 }
 
 /// 6-tab Fluent 2 Settings dialog implementing [`SettingsDialogHost`].
@@ -464,6 +478,7 @@ impl SettingsDialog {
                 volumes: Vec::new(),
                 volume_status_flags: BTreeMap::new(),
                 volume_status_received: false,
+                updating_volume_list: false,
                 category_list: HWND::default(),
                 add_category_btn: HWND::default(),
                 remove_category_btn: HWND::default(),
@@ -618,6 +633,32 @@ fn lv_insert_row(lv: HWND, row: usize, cols: &[&str]) {
     }
 }
 
+fn lv_subitem_rect(lv: HWND, row: usize, col: usize) -> Option<RECT> {
+    const K_LVIR_BOUNDS: i32 = 0;
+    const K_LVIR_LABEL: i32 = 2;
+    let mut rc = RECT {
+        left: if col == 0 {
+            K_LVIR_LABEL
+        } else {
+            K_LVIR_BOUNDS
+        },
+        top: col as i32,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: `LVM_GETSUBITEMRECT` populates `rc` with cell bounds inside `SysListView32`.
+    let ok = unsafe {
+        SendMessageW(
+            lv,
+            K_LVM_GETSUBITEMRECT,
+            Some(WPARAM(row)),
+            Some(LPARAM((&raw mut rc) as isize)),
+        )
+        .0 != 0
+    };
+    (ok && rc.right > rc.left && rc.bottom > rc.top).then_some(rc)
+}
+
 fn lv_set_check(lv: HWND, row: usize, checked: bool) {
     let state_val = if checked { 2u32 << 12 } else { 1u32 << 12 };
     let mut item = LVITEMW {
@@ -656,29 +697,40 @@ fn category_edit_subclass_proc(
     msg: u32,
     wparam: WPARAM,
     _lparam: LPARAM,
-    pending: &mut Arc<Mutex<Option<InlineEditAction>>>,
+    state: &mut InlineEditSubState,
 ) -> Option<LRESULT> {
+    if msg == K_WM_GETDLGCODE {
+        return Some(LRESULT(K_DLGC_WANTALLKEYS));
+    }
     if msg == WM_KEYDOWN {
         let vk = wparam.0 as u16;
-        if vk == VK_RETURN.0 {
-            *pending.lock() = Some(InlineEditAction {
-                accept: true,
+        if vk == VK_RETURN.0 || vk == VK_ESCAPE.0 {
+            *state.pending.lock() = Some(InlineEditAction {
+                accept: vk == VK_RETURN.0,
                 captured_chord: None,
             });
+            if !state.dialog.0.is_null() {
+                // SAFETY: Posting finish wake message to parent Settings dialog.
+                unsafe {
+                    let _ =
+                        PostMessageW(Some(state.dialog), state.finish_msg, WPARAM(0), LPARAM(0));
+                }
+            }
             return Some(LRESULT(0));
         }
-        if vk == VK_ESCAPE.0 {
-            *pending.lock() = Some(InlineEditAction {
-                accept: false,
-                captured_chord: None,
-            });
-            return Some(LRESULT(0));
-        }
+    } else if msg == WM_CHAR && (wparam.0 == 0x0D || wparam.0 == 0x1B) {
+        return Some(LRESULT(0));
     } else if msg == WM_KILLFOCUS {
-        *pending.lock() = Some(InlineEditAction {
+        *state.pending.lock() = Some(InlineEditAction {
             accept: true,
             captured_chord: None,
         });
+        if !state.dialog.0.is_null() {
+            // SAFETY: Posting finish wake message on focus loss.
+            unsafe {
+                let _ = PostMessageW(Some(state.dialog), state.finish_msg, WPARAM(0), LPARAM(0));
+            }
+        }
     }
     None
 }
@@ -688,15 +740,25 @@ fn shortcut_edit_subclass_proc(
     msg: u32,
     wparam: WPARAM,
     _lparam: LPARAM,
-    pending: &mut Arc<Mutex<Option<InlineEditAction>>>,
+    state: &mut InlineEditSubState,
 ) -> Option<LRESULT> {
+    if msg == K_WM_GETDLGCODE {
+        return Some(LRESULT(K_DLGC_WANTALLKEYS));
+    }
     if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
         let vk = wparam.0 as u16;
         if vk == VK_ESCAPE.0 {
-            *pending.lock() = Some(InlineEditAction {
+            *state.pending.lock() = Some(InlineEditAction {
                 accept: false,
                 captured_chord: None,
             });
+            if !state.dialog.0.is_null() {
+                // SAFETY: Posting finish wake message to parent Settings dialog.
+                unsafe {
+                    let _ =
+                        PostMessageW(Some(state.dialog), state.finish_msg, WPARAM(0), LPARAM(0));
+                }
+            }
             return Some(LRESULT(0));
         }
         if matches!(vk, 0x10..=0x12 | 0x5B | 0x5C) {
@@ -720,17 +782,32 @@ fn shortcut_edit_subclass_proc(
         if alt {
             mods |= KeyModifiers::ALT;
         }
-        *pending.lock() = Some(InlineEditAction {
+        *state.pending.lock() = Some(InlineEditAction {
             accept: true,
             captured_chord: Some(KeyChord::new(vk, mods)),
         });
+        if !state.dialog.0.is_null() {
+            // SAFETY: Posting finish wake message after shortcut capture.
+            unsafe {
+                let _ = PostMessageW(Some(state.dialog), state.finish_msg, WPARAM(0), LPARAM(0));
+            }
+        }
+        return Some(LRESULT(0));
+    }
+    if msg == WM_CHAR {
         return Some(LRESULT(0));
     }
     if msg == WM_KILLFOCUS {
-        *pending.lock() = Some(InlineEditAction {
+        *state.pending.lock() = Some(InlineEditAction {
             accept: false,
             captured_chord: None,
         });
+        if !state.dialog.0.is_null() {
+            // SAFETY: Posting finish wake message on focus loss.
+            unsafe {
+                let _ = PostMessageW(Some(state.dialog), state.finish_msg, WPARAM(0), LPARAM(0));
+            }
+        }
     }
     None
 }
@@ -1397,10 +1474,11 @@ impl SettingsInner {
         index_health_name(derive_index_health(&conds)).to_owned()
     }
 
-    fn update_volume_list(&self) {
+    fn update_volume_list(&mut self) {
         if self.volume_list.0.is_null() {
             return;
         }
+        self.updating_volume_list = true;
         // SAFETY: Updating `SysListView32` volume list rows and checkboxes.
         unsafe {
             let _ = SendMessageW(
@@ -1414,6 +1492,29 @@ impl SettingsInner {
             let status = self.status_text_for_volume(i);
             lv_insert_row(self.volume_list, i, &[&v.display_name, &status]);
             lv_set_check(self.volume_list, i, v.indexed);
+        }
+        self.updating_volume_list = false;
+    }
+
+    fn update_volume_status_row(&self, row: usize) {
+        if self.volume_list.0.is_null() || row >= self.volumes.len() {
+            return;
+        }
+        let status = self.status_text_for_volume(row);
+        let mut sw = to_wide_null(&status);
+        let mut sub = LVITEMW {
+            iSubItem: 1,
+            pszText: windows_core::PWSTR(sw.as_mut_ptr()),
+            ..Default::default()
+        };
+        // SAFETY: Updating volume row status subitem in `SysListView32`.
+        unsafe {
+            let _ = SendMessageW(
+                self.volume_list,
+                LVM_SETITEMTEXTW,
+                Some(WPARAM(row)),
+                Some(LPARAM((&raw mut sub) as isize)),
+            );
         }
     }
 
@@ -1516,7 +1617,14 @@ impl SettingsInner {
         }
     }
 
-    fn populate_storage_page(&self) {
+    fn ensure_storage_categories(&mut self) {
+        if self.settings_draft.storage_categories.is_empty() {
+            self.settings_draft.storage_categories = CategoryEngine::new().save_to_settings();
+        }
+    }
+
+    fn populate_storage_page(&mut self) {
+        self.ensure_storage_categories();
         if self.category_list.0.is_null() {
             return;
         }
@@ -1529,12 +1637,7 @@ impl SettingsInner {
                 Some(LPARAM(0)),
             );
         }
-        let cats = if self.settings_draft.storage_categories.is_empty() {
-            CategoryEngine::new().save_to_settings()
-        } else {
-            self.settings_draft.storage_categories.clone()
-        };
-        for (i, (name, exts)) in cats.iter().enumerate() {
+        for (i, (name, exts)) in self.settings_draft.storage_categories.iter().enumerate() {
             lv_insert_row(self.category_list, i, &[name, exts]);
         }
     }
@@ -1765,14 +1868,16 @@ impl SettingsInner {
         }
     }
 
-    fn browse_startup_folder(&self) {
+    fn pick_folder(&self, title: &str) -> Option<String> {
+        let title_w = to_wide_null(title);
         // SAFETY: Opening COM `IFileOpenDialog` folder picker.
         unsafe {
             let Ok(dlg): windows_core::Result<IFileOpenDialog> =
                 CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
             else {
-                return;
+                return None;
             };
+            let _ = dlg.SetTitle(PCWSTR(title_w.as_ptr()));
             if let Ok(opts) = dlg.GetOptions() {
                 let _ = dlg.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
             }
@@ -1783,13 +1888,82 @@ impl SettingsInner {
             {
                 let path = pwstr.to_string().unwrap_or_default();
                 CoTaskMemFree(Some(pwstr.0.cast::<c_void>()));
-                set_ctrl_text(self.startup_path_edit, &path);
+                if !path.is_empty() {
+                    return Some(path);
+                }
             }
         }
+        None
+    }
+
+    fn browse_startup_folder(&self) {
+        if let Some(path) = self.pick_folder("Select Startup Folder") {
+            set_ctrl_text(self.startup_path_edit, &path);
+        }
+    }
+
+    fn add_volume_rule(&mut self) {
+        let Some(path) = self.pick_folder("Select Folder for Indexing Rule") else {
+            return;
+        };
+        let selected_vol = lv_selected_index(self.volume_list);
+        let mut volume_key = selected_vol
+            .and_then(|sel| self.volumes.get(sel))
+            .map(|v| v.path.clone())
+            .unwrap_or_default();
+        if volume_key.is_empty() {
+            let root = std::path::Path::new(&path)
+                .ancestors()
+                .last()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            volume_key = root;
+        }
+        if volume_key.is_empty() {
+            return;
+        }
+
+        let vs_idx = match self
+            .settings_draft
+            .indexing
+            .iter()
+            .position(|s| windows_path_equal(&s.key, &volume_key))
+        {
+            Some(idx) => idx,
+            None => {
+                self.settings_draft.indexing.push(VolumeSetting {
+                    key: volume_key,
+                    enabled: true,
+                    rules: Vec::new(),
+                });
+                self.settings_draft.indexing.len() - 1
+            }
+        };
+
+        // SAFETY: Reading `Exclude` rule checkbox state.
+        let include = unsafe {
+            SendMessageW(
+                self.exclude_rule_check,
+                BM_GETCHECK,
+                Some(WPARAM(0)),
+                Some(LPARAM(0)),
+            )
+            .0 as usize
+                != BST_CHECKED_VAL
+        };
+        let rules = &mut self.settings_draft.indexing[vs_idx].rules;
+        if !rules
+            .iter()
+            .any(|r| windows_path_equal(&r.path, &path) && r.include == include)
+        {
+            rules.push(DirectoryRule { path, include });
+        }
+        self.update_rule_list();
     }
 
     fn begin_category_edit(&mut self, row: usize, col: usize) {
         self.finish_category_edit();
+        self.ensure_storage_categories();
         if row >= self.settings_draft.storage_categories.len() {
             return;
         }
@@ -1801,6 +1975,20 @@ impl SettingsInner {
         self.category_edit_row = Some(row);
         self.category_edit_col = col;
         *self.category_pending.lock() = None;
+        let (x, y, w, h) = lv_subitem_rect(self.category_list, row, col).map_or_else(
+            || {
+                let x = if col == 0 { 8 } else { 150 };
+                (x, (row as i32 + 1) * 20, 220, 22)
+            },
+            |r| {
+                (
+                    r.left,
+                    r.top,
+                    (r.right - r.left).max(40),
+                    (r.bottom - r.top).max(18),
+                )
+            },
+        );
         let ed = create_dlg_child(
             self.category_list,
             "EDIT",
@@ -1811,15 +1999,27 @@ impl SettingsInner {
         );
         self.category_edit = ed;
         if !ed.0.is_null() {
-            // SAFETY: Positioning inline editor over category list row.
+            // SAFETY: Positioning inline editor over category subitem cell and focusing.
             unsafe {
-                let _ = SetWindowPos(ed, None, 10, (row as i32 + 1) * 20, 260, 22, SWP_NOZORDER);
+                if let Some(f) = self.body_font.as_ref() {
+                    let _ = SendMessageW(
+                        ed,
+                        WM_SETFONT,
+                        Some(WPARAM(f.as_raw().0 as usize)),
+                        Some(LPARAM(1)),
+                    );
+                }
+                let _ = SetWindowPos(ed, None, x, y, w, h, SWP_NOZORDER);
                 let _ = SetFocus(Some(ed));
             }
             self.category_subclass = SubclassGuard::attach(
                 ed,
                 K_CATEGORY_EDIT_SUBCLASS_ID,
-                Arc::clone(&self.category_pending),
+                InlineEditSubState {
+                    dialog: self.dialog,
+                    finish_msg: K_WM_FINISH_CATEGORY_EDIT,
+                    pending: Arc::clone(&self.category_pending),
+                },
                 category_edit_subclass_proc,
             );
         }
@@ -1857,6 +2057,17 @@ impl SettingsInner {
         }
         self.shortcut_edit_row = Some(row);
         *self.shortcut_pending.lock() = None;
+        let (x, y, w, h) = lv_subitem_rect(self.shortcut_list, row, 1).map_or_else(
+            || (250, (row as i32 + 1) * 20, 210, 22),
+            |r| {
+                (
+                    r.left,
+                    r.top,
+                    (r.right - r.left).max(80),
+                    (r.bottom - r.top).max(18),
+                )
+            },
+        );
         let ed = create_dlg_child(
             self.shortcut_list,
             "EDIT",
@@ -1867,15 +2078,27 @@ impl SettingsInner {
         );
         self.shortcut_edit = ed;
         if !ed.0.is_null() {
-            // SAFETY: Positioning inline shortcut recorder over selected row.
+            // SAFETY: Positioning inline shortcut recorder over shortcut cell and focusing.
             unsafe {
-                let _ = SetWindowPos(ed, None, 250, (row as i32 + 1) * 20, 210, 22, SWP_NOZORDER);
+                if let Some(f) = self.body_font.as_ref() {
+                    let _ = SendMessageW(
+                        ed,
+                        WM_SETFONT,
+                        Some(WPARAM(f.as_raw().0 as usize)),
+                        Some(LPARAM(1)),
+                    );
+                }
+                let _ = SetWindowPos(ed, None, x, y, w, h, SWP_NOZORDER);
                 let _ = SetFocus(Some(ed));
             }
             self.shortcut_subclass = SubclassGuard::attach(
                 ed,
                 K_SHORTCUT_EDIT_SUBCLASS_ID,
-                Arc::clone(&self.shortcut_pending),
+                InlineEditSubState {
+                    dialog: self.dialog,
+                    finish_msg: K_WM_FINISH_SHORTCUT_EDIT,
+                    pending: Arc::clone(&self.shortcut_pending),
+                },
                 shortcut_edit_subclass_proc,
             );
         }
@@ -2377,6 +2600,14 @@ unsafe extern "system" fn settings_wnd_proc(
                 inner.apply_volume_statuses(*records);
                 LRESULT(0)
             }
+            x if x == K_WM_FINISH_CATEGORY_EDIT => {
+                inner.finish_category_edit();
+                LRESULT(0)
+            }
+            x if x == K_WM_FINISH_SHORTCUT_EDIT => {
+                inner.finish_shortcut_edit();
+                LRESULT(0)
+            }
             WM_NOTIFY => {
                 if lparam.0 != 0 {
                     let hdr = &*(lparam.0 as *const NMHDR);
@@ -2391,26 +2622,84 @@ unsafe extern "system" fn settings_wnd_proc(
                         inner.switch_page(page);
                         return LRESULT(0);
                     }
-                    if hdr.idFrom == K_VOLUME_LIST_ID && hdr.code == 0xFFFF_FF9B {
-                        // LVN_ITEMCHANGED = -101
+                    if hdr.idFrom == K_VOLUME_LIST_ID && hdr.code == K_LVN_ITEMCHANGED {
                         let nmlv = &*(lparam.0 as *const NMLISTVIEW);
                         if nmlv.iItem >= 0 {
-                            inner.update_status_explanation(nmlv.iItem as usize);
+                            let row = nmlv.iItem as usize;
+                            let state_changed = (nmlv.uChanged & LVIF_STATE).0 != 0
+                                && ((nmlv.uNewState ^ nmlv.uOldState) & 0xF000) != 0;
+                            if state_changed
+                                && !inner.updating_volume_list
+                                && row < inner.volumes.len()
+                            {
+                                let checked = ((nmlv.uNewState >> 12) & 0xF) == 2;
+                                let vol_path = inner.volumes[row].path.clone();
+                                inner.volumes[row].indexed = checked;
+                                if let Some(vs) = inner
+                                    .settings_draft
+                                    .indexing
+                                    .iter_mut()
+                                    .find(|s| windows_path_equal(&s.key, &vol_path))
+                                {
+                                    vs.enabled = checked;
+                                } else if checked {
+                                    inner.volumes[row].in_selection = true;
+                                    inner.settings_draft.indexing.push(VolumeSetting {
+                                        key: vol_path,
+                                        enabled: true,
+                                        rules: Vec::new(),
+                                    });
+                                }
+                                inner.update_volume_status_row(row);
+                            }
+                            inner.update_status_explanation(row);
                             inner.update_rule_list();
                         }
                         return LRESULT(0);
                     }
                     if hdr.idFrom == K_CATEGORY_LIST_ID && hdr.code == K_NM_DBLCLK {
-                        if let Some(row) = lv_selected_index(inner.category_list) {
-                            inner.begin_category_edit(row, 1);
+                        let nma = &*(lparam.0 as *const NMITEMACTIVATE);
+                        let row = if nma.iItem >= 0 {
+                            Some(nma.iItem as usize)
+                        } else {
+                            lv_selected_index(inner.category_list)
+                        };
+                        if let Some(row) = row {
+                            let col = if nma.iSubItem == 0 { 0 } else { 1 };
+                            inner.begin_category_edit(row, col);
                         }
                         return LRESULT(0);
                     }
                     if hdr.idFrom == K_SHORTCUT_LIST_ID && hdr.code == K_NM_DBLCLK {
-                        if let Some(row) = lv_selected_index(inner.shortcut_list) {
+                        let nma = &*(lparam.0 as *const NMITEMACTIVATE);
+                        let row = if nma.iItem >= 0 {
+                            Some(nma.iItem as usize)
+                        } else {
+                            lv_selected_index(inner.shortcut_list)
+                        };
+                        if let Some(row) = row {
                             inner.begin_shortcut_edit(row);
                         }
                         return LRESULT(0);
+                    }
+                    if hdr.idFrom == K_CATEGORY_LIST_ID && hdr.code == K_LVN_KEYDOWN {
+                        let nmk = &*(lparam.0 as *const NMLVKEYDOWN);
+                        if (nmk.wVKey == VK_RETURN.0 || nmk.wVKey == VK_F2.0)
+                            && let Some(row) = lv_selected_index(inner.category_list)
+                        {
+                            let col = if nmk.wVKey == VK_F2.0 { 0 } else { 1 };
+                            inner.begin_category_edit(row, col);
+                            return LRESULT(0);
+                        }
+                    }
+                    if hdr.idFrom == K_SHORTCUT_LIST_ID && hdr.code == K_LVN_KEYDOWN {
+                        let nmk = &*(lparam.0 as *const NMLVKEYDOWN);
+                        if (nmk.wVKey == VK_RETURN.0 || nmk.wVKey == VK_F2.0)
+                            && let Some(row) = lv_selected_index(inner.shortcut_list)
+                        {
+                            inner.begin_shortcut_edit(row);
+                            return LRESULT(0);
+                        }
                     }
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -2488,30 +2777,7 @@ unsafe extern "system" fn settings_wnd_proc(
                         }
                     }
                     K_ADD_RULE_ID => {
-                        if let Some(sel) = lv_selected_index(inner.volume_list)
-                            && let Some(vol) = inner.volumes.get(sel)
-                        {
-                            let include = SendMessageW(
-                                inner.exclude_rule_check,
-                                BM_GETCHECK,
-                                Some(WPARAM(0)),
-                                Some(LPARAM(0)),
-                            )
-                            .0 as usize
-                                != BST_CHECKED_VAL;
-                            if let Some(vs) = inner
-                                .settings_draft
-                                .indexing
-                                .iter_mut()
-                                .find(|s| windows_path_equal(&s.key, &vol.path))
-                            {
-                                vs.rules.push(DirectoryRule {
-                                    path: vol.path.clone(),
-                                    include,
-                                });
-                            }
-                            inner.update_rule_list();
-                        }
+                        inner.add_volume_rule();
                     }
                     K_REMOVE_RULE_ID => {
                         if let (Some(vsel), Some(rsel)) = (
@@ -2563,6 +2829,7 @@ unsafe extern "system" fn settings_wnd_proc(
                         }
                     }
                     K_ADD_CATEGORY_ID => {
+                        inner.ensure_storage_categories();
                         inner
                             .settings_draft
                             .storage_categories
@@ -2570,6 +2837,7 @@ unsafe extern "system" fn settings_wnd_proc(
                         inner.populate_storage_page();
                     }
                     K_REMOVE_CATEGORY_ID => {
+                        inner.ensure_storage_categories();
                         if let Some(row) = lv_selected_index(inner.category_list)
                             && row < inner.settings_draft.storage_categories.len()
                         {
@@ -2689,6 +2957,17 @@ unsafe extern "system" fn settings_wnd_proc(
 impl SettingsDialogHost for SettingsDialog {
     fn show(&mut self) {
         self.inner.settings_draft = load_settings(false);
+        self.inner
+            .shortcut_draft
+            .reset_defaults(&self.inner.registry);
+        if let Some(path) = shortcut_settings_path()
+            && let Ok(json) = std::fs::read_to_string(&path)
+        {
+            let _ = self
+                .inner
+                .shortcut_draft
+                .load_json_str(&json, &self.inner.registry, |_| {});
+        }
         self.inner.ensure_dialog();
         self.inner.populate_all_pages();
         self.inner.switch_page(0);

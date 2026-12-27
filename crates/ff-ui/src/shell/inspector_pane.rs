@@ -3,9 +3,11 @@
 
 use ff_protocol::windows_path::windows_path_equal;
 use ff_ui_core::explorer_types::{ExplorerFileItem, InspectorPaneMode};
+use ff_ui_core::seams::uia_identity::uia_hash_str;
 use ff_ui_core::ui_theme::{ColorF, RectF, UiTheme};
 use ff_ui_win32::d2d_renderer::{D2DRenderer, TextStyle};
 use ff_ui_win32::ui_style::{fill_rounded_rect, to_d2d_color, to_d2d_rect};
+use ff_ui_win32::uia_bridge::UiaNodeMutationKind;
 use ff_ui_win32::util::to_wide;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
@@ -22,8 +24,8 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_ENCRYPTED,
-    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_ATTRIBUTE_SYSTEM,
+    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_READONLY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM,
 };
 use windows_core::Interface;
 
@@ -252,6 +254,9 @@ impl ExplorerInspectorPane {
         self.folder_summary_total_bytes_known = folder_summary_total_bytes_known;
         self.folder_summary_path = folder_summary_path.to_owned();
         self.folder_agg_known = false;
+        self.preview_result = None;
+        self.preview_bitmap = None;
+        self.preview_bitmap_generation = 0;
         self.details_scroll_y = 0.0;
         self.preview_scroll_y = 0.0;
         self.hovered_body_idx = None;
@@ -685,6 +690,17 @@ impl ExplorerInspectorPane {
                 );
                 y += 28.0;
             }
+            if self.folder_agg_known && self.folder_agg_allocated > 0 {
+                draw_clipped(
+                    ctx,
+                    renderer,
+                    &body_fmt,
+                    &format!("Size on disk: {}", format_size(self.folder_agg_allocated)),
+                    RectF::new(left, y, right, y + 22.0),
+                    theme.text_secondary,
+                );
+                y += 26.0;
+            }
             if !self.folder_summary_path.is_empty() {
                 let dm_rect = RectF::new(left, y + 4.0, (left + 132.0).min(right), y + 34.0);
                 fill_round_rect(ctx, renderer, dm_rect, 6.0, theme.control_fill);
@@ -950,7 +966,7 @@ impl ExplorerInspectorPane {
                     format_with_commas(self.folder_agg_count)
                 )
             } else if item.folder_size_known {
-                format_size(item.size_bytes)
+                format_size(item.folder_size_bytes)
             } else {
                 "Calculating...".to_owned()
             }
@@ -962,14 +978,26 @@ impl ExplorerInspectorPane {
             )
         };
 
-        let mut rows: Vec<(&str, String, HitKind)> = vec![
-            ("Size", size_val, HitKind::PropertyCopy),
-            (
-                "Date modified",
-                format_filetime(item.modified_time),
+        let mut rows: Vec<(&str, String, HitKind)> =
+            vec![("Size", size_val, HitKind::PropertyCopy)];
+        if item.is_directory && self.folder_agg_known && self.folder_agg_allocated > 0 {
+            rows.push((
+                "Size on disk",
+                format_size(self.folder_agg_allocated),
                 HitKind::PropertyCopy,
-            ),
-        ];
+            ));
+        } else if !item.is_directory && item.allocated_size_known {
+            rows.push((
+                "Size on disk",
+                format_size(item.allocated_size_bytes),
+                HitKind::PropertyCopy,
+            ));
+        }
+        rows.push((
+            "Date modified",
+            format_filetime(item.modified_time),
+            HitKind::PropertyCopy,
+        ));
         if item.created_time > 0 {
             rows.push((
                 "Date created",
@@ -1054,6 +1082,9 @@ impl ExplorerInspectorPane {
         if (item.attributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
             attr_labels.push("Reparse");
         }
+        if (item.attributes & FILE_ATTRIBUTE_OFFLINE.0) != 0 {
+            attr_labels.push("Offline");
+        }
         if item.is_cloud_placeholder {
             attr_labels.push("Cloud-only");
         }
@@ -1127,6 +1158,28 @@ impl ExplorerInspectorPane {
                 theme.text_secondary,
             );
             self.preview_content_height = 80.0;
+            return;
+        }
+
+        if self.items[0].is_cloud_placeholder {
+            draw_clipped(
+                ctx,
+                renderer,
+                &title_fmt,
+                &self.items[0].name,
+                RectF::new(left, y, right, y + 26.0),
+                theme.text,
+            );
+            y += 30.0;
+            draw_clipped(
+                ctx,
+                renderer,
+                &body_fmt,
+                "Online-only cloud file — not downloaded automatically to preserve bandwidth.",
+                RectF::new(left, y, right, y + 56.0),
+                theme.text_secondary,
+            );
+            self.preview_content_height = (y + 64.0 - base_y).max(0.0);
             return;
         }
 
@@ -1505,5 +1558,33 @@ impl ExplorerInspectorPane {
             summary.value = first.full_path.clone();
             out.push(summary);
         }
+    }
+
+    pub fn handle_uia_action(&self, scope_hash: u64, kind: UiaNodeMutationKind) -> bool {
+        if !matches!(
+            kind,
+            UiaNodeMutationKind::Invoke | UiaNodeMutationKind::Select
+        ) {
+            return false;
+        }
+        if scope_hash == uia_hash_str("inspector.tab.details") {
+            if let Some(ref cb) = self.callbacks.on_set_mode {
+                cb(InspectorPaneMode::Details);
+            }
+            return true;
+        }
+        if scope_hash == uia_hash_str("inspector.tab.preview") {
+            if let Some(ref cb) = self.callbacks.on_set_mode {
+                cb(InspectorPaneMode::Preview);
+            }
+            return true;
+        }
+        if scope_hash == uia_hash_str("inspector.close") {
+            if let Some(ref cb) = self.callbacks.on_close {
+                cb();
+            }
+            return true;
+        }
+        false
     }
 }

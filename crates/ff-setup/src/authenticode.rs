@@ -33,9 +33,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_READ, GetFileInformationByHandle, OPEN_EXISTING,
 };
 
-use crate::pinned_signatures::{
-    Thumbprint, constant_time_thumbprint_equal, is_placeholder_thumbprint,
-};
+use crate::pinned_signatures::Thumbprint;
+#[cfg(not(feature = "diagnostic-allow-unsigned"))]
+use crate::pinned_signatures::{constant_time_thumbprint_equal, is_placeholder_thumbprint};
 use crate::win32_util::{Win32Handle, get_final_path, path_to_wide_null, to_wide_null};
 
 /// RAII guard ensuring `WTD_STATEACTION_CLOSE` is always invoked after

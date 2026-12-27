@@ -202,11 +202,34 @@ pub fn is_dehydrated_cloud_placeholder_path(path: &str) -> bool {
     false
 }
 
-fn is_cloud_placeholder_descriptor(desc: &BridgePreviewDescriptor) -> bool {
+fn is_directory_descriptor(desc: &BridgePreviewDescriptor) -> bool {
     if desc.is_directory
         || (desc.attributes != INVALID_FILE_ATTRIBUTES
             && (desc.attributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0)
     {
+        return true;
+    }
+    if desc.path.is_empty() {
+        return false;
+    }
+    let ext_w = extended_length_path_wide(&desc.path);
+    let mut attr_data = WIN32_FILE_ATTRIBUTE_DATA::default();
+    // SAFETY: Reading metadata-only directory attribute without opening or hydrating the path.
+    if unsafe {
+        GetFileAttributesExW(
+            PCWSTR(ext_w.as_ptr()),
+            GetFileExInfoStandard,
+            (&raw mut attr_data).cast::<c_void>(),
+        )
+        .is_ok()
+    } {
+        return (attr_data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+    }
+    false
+}
+
+fn is_cloud_placeholder_descriptor(desc: &BridgePreviewDescriptor) -> bool {
+    if is_directory_descriptor(desc) {
         return false;
     }
     if is_cloud_placeholder_attributes(desc.attributes) {
@@ -274,7 +297,10 @@ impl PreviewProvider for ImagePreviewProvider {
         desc: &BridgePreviewDescriptor,
         cancelled: &AtomicBool,
     ) -> MatchResult {
-        if cancelled.load(Ordering::Acquire) {
+        if cancelled.load(Ordering::Acquire)
+            || is_directory_descriptor(desc)
+            || desc.path.is_empty()
+        {
             return MatchResult::NoMatch;
         }
         if is_image_preview_extension(&desc.path) {
@@ -291,6 +317,12 @@ impl PreviewProvider for ImagePreviewProvider {
     ) -> PreviewResult {
         if cancelled.load(Ordering::Acquire) {
             return PreviewResult::default();
+        }
+        if is_directory_descriptor(desc) {
+            return PreviewResult {
+                state: PreviewState::Unsupported,
+                ..Default::default()
+            };
         }
         if is_cloud_placeholder_descriptor(desc) {
             return PreviewResult {
@@ -520,7 +552,10 @@ impl PreviewProvider for ArchivePreviewProvider {
         desc: &BridgePreviewDescriptor,
         cancelled: &AtomicBool,
     ) -> MatchResult {
-        if cancelled.load(Ordering::Acquire) {
+        if cancelled.load(Ordering::Acquire)
+            || is_directory_descriptor(desc)
+            || desc.path.is_empty()
+        {
             return MatchResult::NoMatch;
         }
         if is_archive_preview_extension(&desc.path) {
@@ -537,6 +572,12 @@ impl PreviewProvider for ArchivePreviewProvider {
     ) -> PreviewResult {
         if cancelled.load(Ordering::Acquire) {
             return PreviewResult::default();
+        }
+        if is_directory_descriptor(desc) {
+            return PreviewResult {
+                state: PreviewState::Unsupported,
+                ..Default::default()
+            };
         }
         if is_cloud_placeholder_descriptor(desc) {
             return PreviewResult {
@@ -614,17 +655,16 @@ impl PreviewProvider for TextPreviewProvider {
         desc: &BridgePreviewDescriptor,
         cancelled: &AtomicBool,
     ) -> MatchResult {
-        if cancelled.load(Ordering::Acquire) {
+        if cancelled.load(Ordering::Acquire)
+            || is_directory_descriptor(desc)
+            || desc.path.is_empty()
+        {
             return MatchResult::NoMatch;
         }
         if is_text_extension_match(&desc.path) {
             return MatchResult::ExtensionMatch;
         }
-        if is_known_binary_extension(&desc.path)
-            || is_cloud_placeholder_descriptor(desc)
-            || desc.is_directory
-            || desc.path.is_empty()
-        {
+        if is_known_binary_extension(&desc.path) || is_cloud_placeholder_descriptor(desc) {
             return MatchResult::NoMatch;
         }
         let Ok(handle) = open_read_no_recall(&desc.path, true) else {
@@ -659,6 +699,12 @@ impl PreviewProvider for TextPreviewProvider {
     ) -> PreviewResult {
         if cancelled.load(Ordering::Acquire) {
             return PreviewResult::default();
+        }
+        if is_directory_descriptor(desc) {
+            return PreviewResult {
+                state: PreviewState::Unsupported,
+                ..Default::default()
+            };
         }
         if is_cloud_placeholder_descriptor(desc) {
             return PreviewResult {
@@ -756,7 +802,7 @@ impl PreviewProvider for ShellThumbnailPreviewProvider {
         cancelled: &AtomicBool,
     ) -> MatchResult {
         if cancelled.load(Ordering::Acquire)
-            || desc.is_directory
+            || is_directory_descriptor(desc)
             || desc.path.is_empty()
             || is_cloud_placeholder_descriptor(desc)
         {
@@ -776,6 +822,12 @@ impl PreviewProvider for ShellThumbnailPreviewProvider {
     ) -> PreviewResult {
         if cancelled.load(Ordering::Acquire) {
             return PreviewResult::default();
+        }
+        if is_directory_descriptor(desc) {
+            return PreviewResult {
+                state: PreviewState::Unsupported,
+                ..Default::default()
+            };
         }
         if is_cloud_placeholder_descriptor(desc) {
             return PreviewResult {
@@ -1041,6 +1093,12 @@ fn run_providers(
     descriptor: &BridgePreviewDescriptor,
     cancelled: &AtomicBool,
 ) -> PreviewResult {
+    if is_directory_descriptor(descriptor) {
+        return PreviewResult {
+            state: PreviewState::Unsupported,
+            ..Default::default()
+        };
+    }
     if is_cloud_placeholder_descriptor(descriptor) {
         return PreviewResult {
             state: PreviewState::CloudPlaceholder,

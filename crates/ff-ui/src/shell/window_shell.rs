@@ -10,19 +10,25 @@
 //! `ShellContextMenu`, `OleDragDrop`, `BatchRenameDialog`, `ConflictDialog`,
 //! `ArchiveWorker`, `ParallelStorageScanner`, `QuickActions`).
 
-use std::collections::VecDeque;
+use std::cell::RefCell;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ff_protocol::settings::{
-    BrowseViewMode, DensityPreference, Settings, ThemePreference, load_settings, save_settings,
+    BrowseViewMode, DensityPreference, Settings, ThemePreference, load_legacy_shortcut_settings,
+    load_settings, save_settings, shortcut_settings_path,
 };
 use ff_protocol::snapshot_format::{DirectoryEnumerationStatus, SnapshotDirectory};
 use ff_protocol::ui_protocol::{
     DirectoryErrorReason, FolderAggregateStatus, IndexedSearchResponse, IndexedSearchStatus,
 };
 use ff_protocol::windows_path::windows_path_equal;
+use ff_ui_core::commands::{
+    CommandRegistry, KeyChord, KeyModifiers, ShortcutMap, ShortcutScope, noop_handler,
+    register_baseline_commands,
+};
 use ff_ui_core::explorer_types::{
     EngineConnectionState, ExplorerFileItem, ExplorerSearchState, ExplorerShellRects,
     ExplorerSortField, ExplorerStatusInfo, ExplorerTabInfo, ExplorerViewKind, FileDisplayMode,
@@ -35,7 +41,7 @@ use ff_ui_core::navigation::{
 use ff_ui_core::seams::uia_identity::uia_hash_str;
 use ff_ui_core::storage::StorageTree;
 use ff_ui_core::ui_theme::{RectF, UiDensityProfile, get_ui_theme};
-use ff_ui_core::uia::UiaOwnerState;
+use ff_ui_core::uia::{UiaEventKind, UiaEventNotification, UiaOwnerState};
 use ff_ui_win32::d2d_renderer::D2DRenderer;
 use ff_ui_win32::drive_info::{DriveMetadata, query_all_drive_metadata};
 use ff_ui_win32::extended_path::extended_length_path_wide;
@@ -43,23 +49,33 @@ use ff_ui_win32::native_chrome::{
     NcMaximizeButtonState, apply_immersive_dark_title_bar, apply_mica_alt_backdrop,
     enable_native_dark_popup_menus, handle_wm_nccalcsize, handle_wm_nchittest,
     handle_wm_nclbuttondown, handle_wm_nclbuttonup, handle_wm_ncmouseleave, handle_wm_ncmousemove,
+    system_high_contrast,
 };
 use ff_ui_win32::owned_message_drain::drain_owned_messages_on_destroy;
-use ff_ui_win32::ui_style::{to_d2d_color, to_d2d_rect};
+use ff_ui_win32::ui_style::{sys_color_d2d, to_d2d_color, to_d2d_rect};
 use ff_ui_win32::uia_bridge::{
     UiaActionBinding, UiaAdvisedEvents, UiaMutationChannel, UiaNodeDescriptor, UiaNodeKey,
     UiaNodeMutationKind, UiaProviderModel, UiaQueuedMutation, UiaRootProvider, UiaSurfaceNamespace,
     UiaTreeSnapshot, bind_uia_event_router, disconnect_uia_provider, handle_wm_getobject,
 };
-use ff_ui_win32::util::{dpi_scale_for_window, to_wide_null};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use ff_ui_win32::util::{dpi_scale_for_window, from_wide, to_wide_null};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, POINTL, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
 use windows::Win32::Graphics::Direct2D::{ID2D1Brush, ID2D1DeviceContext};
-use windows::Win32::Graphics::Gdi::{ClientToScreen, InvalidateRect, ScreenToClient, ValidateRect};
+use windows::Win32::Graphics::Gdi::{
+    COLOR_WINDOW, ClientToScreen, InvalidateRect, ScreenToClient, ValidateRect,
+};
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN};
 use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Accessibility::IRawElementProviderSimple;
+use windows::Win32::System::Ole::{
+    DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, IDropTarget, RegisterDragDrop,
+    RevokeDragDrop,
+};
+use windows::Win32::UI::Accessibility::{
+    ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded, ExpandCollapseState_LeafNode,
+    IRawElementProviderSimple,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
     TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DELETE, VK_F2, VK_F4, VK_F5, VK_F6, VK_LEFT, VK_MENU,
@@ -69,18 +85,19 @@ const K_WM_MOUSELEAVE: u32 = 0x02A3;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CREATESTRUCTW, CS_DBLCLKS, CW_USEDEFAULT, CreatePopupMenu, CreateWindowExW,
-    DefWindowProcW, DestroyMenu, DestroyWindow, GWLP_USERDATA, GetClientRect, GetCursorPos,
-    GetWindowLongPtrW, IDC_ARROW, IsZoomed, LoadCursorW, LoadIconW, MF_SEPARATOR, MF_STRING,
-    PostMessageW, PostQuitMessage, RegisterClassExW, SHOW_WINDOW_CMD, SW_MAXIMIZE, SW_MINIMIZE,
-    SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
-    TrackPopupMenu, WINDOW_EX_STYLE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE,
+    DefWindowProcW, DestroyMenu, DestroyWindow, GWLP_USERDATA, GWLP_WNDPROC, GetClassNameW,
+    GetClientRect, GetCursorPos, GetWindowLongPtrW, IDC_ARROW, IsWindow, IsZoomed, KillTimer,
+    LoadCursorW, LoadIconW, MF_SEPARATOR, MF_STRING, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SHOW_WINDOW_CMD, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu,
+    WINDOW_EX_STYLE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE,
     WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETOBJECT, WM_KEYDOWN,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
     WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE,
-    WM_SIZE, WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN,
-    WS_OVERLAPPEDWINDOW,
+    WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW,
+    WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
 };
 use windows_core::{Interface, PCWSTR};
 
@@ -113,10 +130,11 @@ use crate::shell_bridge::{
 use super::engine_client::EngineClient;
 use super::engine_status_policy::get_engine_status_presentation;
 use super::explorer_chrome::{
-    ChromeCommandId, ExplorerChrome, ExplorerChromeCallbacks, ScreenPoint, SearchChipCategory,
+    ChromeCommandId, ExplorerChrome, ExplorerChromeCallbacks, K_WM_APP_CHROME_EDIT_ACTION,
+    ScreenPoint, SearchChipCategory,
 };
 use super::explorer_sidebar::{ExplorerSidebar, SidebarItemKind};
-use super::file_list_view::{FileListCallbacks, FileListView};
+use super::file_list_view::{FileListCallbacks, FileListView, K_WM_APP_RENAME_EDIT_ACTION};
 use super::helpers::{
     UIA_CONTROL_BUTTON, UIA_CONTROL_LIST_ITEM, UiaSurfaceNodeDesc, default_system_drive_root,
     describe_type_label, extract_extension_lower, file_name_of, format_display_name, format_size,
@@ -132,6 +150,7 @@ use super::special_views::{
 };
 use super::thumbnail_cache::{ThumbnailCache, WM_APP_THUMBNAIL_READY};
 
+const K_SHELL_CLASS_NAME: &str = "FastFilesMainWindow";
 const K_WM_APP_ENGINE_SNAPSHOT_CHANGED: u32 = WM_APP + 50;
 const K_WM_APP_ENGINE_STATUS_CHANGED: u32 = WM_APP + 51;
 const K_WM_APP_ENGINE_SEARCH_READY: u32 = WM_APP + 52;
@@ -141,8 +160,11 @@ const K_WM_APP_UIA_MUTATION: u32 = WM_APP + 75;
 const K_WM_APP_SHELL_ACTION: u32 = WM_APP + 76;
 const K_WM_APP_STORAGE_SCAN_EVENT: u32 = WM_APP + 77;
 const K_WM_APP_ARCHIVE_DONE: u32 = WM_APP + 78;
+const K_WM_APP_QUERY_DROP_TARGET: u32 = WM_APP + 81;
+const K_WM_APP_UPDATE_DROP_FEEDBACK: u32 = WM_APP + 82;
 
 const K_TIMER_NOTICE_CLEAR: usize = 2;
+const K_TIMER_MARQUEE_SCROLL: usize = 3;
 const K_MK_CONTROL: usize = 0x0008;
 const K_MK_SHIFT: usize = 0x0004;
 
@@ -150,6 +172,22 @@ const K_SPECIAL_DISK_MAP_PREFIX: &str = "Disk Map|";
 const K_SPECIAL_STORAGE_ANALYSIS_PREFIX: &str = "Storage Analysis|";
 
 static ACTIVE_WINDOW_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static LIVE_SHELL_HWNDS: RefCell<HashSet<isize>> = RefCell::new(HashSet::new());
+    static UNADOPTED_SHELL_PTRS: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
+}
+
+struct DropQueryPayload {
+    pt: POINTL,
+    destination: String,
+}
+
+struct DropFeedbackPayload {
+    active: bool,
+    pt: POINTL,
+    effect: u32,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FocusRegion {
@@ -203,6 +241,11 @@ enum ShellAction {
     SelectionChanged,
     SortChanged(ExplorerSortField, bool),
     StartDrag(Vec<String>),
+    DropFiles {
+        sources: Vec<String>,
+        effect: u32,
+        destination: String,
+    },
     FileContextMenu(Option<usize>, ScreenPoint, usize),
     PathContextMenu(String, ScreenPoint),
     RenameItem(ExplorerFileItem, String),
@@ -324,6 +367,9 @@ pub struct WindowShell {
     renderer: D2DRenderer,
     nc_max_state: NcMaximizeButtonState,
     tracking_mouse_leave: bool,
+    marquee_timer_active: bool,
+    shortcuts: ShortcutMap,
+    drop_target: Option<IDropTarget>,
 
     // Services & caches
     engine: Arc<EngineClient>,
@@ -384,7 +430,7 @@ pub struct WindowShell {
 impl WindowShell {
     /// Creates and displays a new FastFiles shell window, optionally navigated to `initial_path`.
     pub fn create(initial_path: Option<&str>, n_cmd_show: i32) -> Option<HWND> {
-        let class_name = to_wide_null("FastFilesMainWindow");
+        let class_name = to_wide_null(K_SHELL_CLASS_NAME);
         // SAFETY: Querying process module handle for window class registration.
         let instance: HINSTANCE = unsafe { GetModuleHandleW(None).unwrap_or_default().into() };
 
@@ -461,6 +507,9 @@ impl WindowShell {
             renderer: D2DRenderer::new(),
             nc_max_state: NcMaximizeButtonState::default(),
             tracking_mouse_leave: false,
+            marquee_timer_active: false,
+            shortcuts: ShortcutMap::new(),
+            drop_target: None,
             engine: Arc::new(EngineClient::new()),
             engine_state: EngineConnectionState::Starting,
             engine_has_coverage: false,
@@ -511,6 +560,9 @@ impl WindowShell {
 
         let title = to_wide_null("FastFiles");
         let raw_ptr = Box::into_raw(shell);
+        UNADOPTED_SHELL_PTRS.with(|set| {
+            set.borrow_mut().insert(raw_ptr as usize);
+        });
         // SAFETY: `CreateWindowExW` uses `WINDOW_EX_STYLE(0)` (never `WS_EX_NOREDIRECTIONBITMAP`)
         // and passes `raw_ptr` cleanly to `WM_NCCREATE`.
         let hwnd = unsafe {
@@ -531,13 +583,26 @@ impl WindowShell {
         };
 
         let Ok(hwnd) = hwnd else {
-            // SAFETY: Window creation failed before `WM_NCCREATE` stored `raw_ptr`; reclaim `Box`.
-            unsafe {
-                drop(Box::from_raw(raw_ptr));
+            // Reclaim `Box` ONLY if `WM_NCCREATE` never adopted `raw_ptr` (avoids double-free if `WM_NCDESTROY` already freed it).
+            let unadopted =
+                UNADOPTED_SHELL_PTRS.with(|set| set.borrow_mut().remove(&(raw_ptr as usize)));
+            if unadopted {
+                // SAFETY: Window creation failed before `WM_NCCREATE` adopted `raw_ptr`.
+                unsafe {
+                    drop(Box::from_raw(raw_ptr));
+                }
             }
             return None;
         };
         if hwnd.0.is_null() {
+            let unadopted =
+                UNADOPTED_SHELL_PTRS.with(|set| set.borrow_mut().remove(&(raw_ptr as usize)));
+            if unadopted {
+                // SAFETY: `raw_ptr` was never adopted by `WM_NCCREATE`.
+                unsafe {
+                    drop(Box::from_raw(raw_ptr));
+                }
+            }
             return None;
         }
 
@@ -548,15 +613,40 @@ impl WindowShell {
         Some(hwnd)
     }
 
+    /// Returns `true` iff `hwnd` is a live, valid [`WindowShell`] window on the UI thread.
+    #[must_use]
+    pub fn is_shell_window(hwnd: HWND) -> bool {
+        if hwnd.0.is_null() {
+            return false;
+        }
+        // SAFETY: Checking Win32 window validity before inspecting class name/wndproc.
+        if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+            return false;
+        }
+        let in_live_set = LIVE_SHELL_HWNDS.with(|set| set.borrow().contains(&(hwnd.0 as isize)));
+        if !in_live_set {
+            return false;
+        }
+        let mut cls_buf = [0u16; 64];
+        // SAFETY: Querying window class name into stack buffer.
+        let len = unsafe { GetClassNameW(hwnd, &mut cls_buf) };
+        if len <= 0 || from_wide(&cls_buf[..len as usize]) != K_SHELL_CLASS_NAME {
+            return false;
+        }
+        // SAFETY: Verifying `GWLP_WNDPROC` matches `Self::wnd_proc`.
+        let proc_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_WNDPROC) };
+        proc_ptr == (Self::wnd_proc as *const () as usize as isize)
+    }
+
     /// Routes keyboard accelerators from the main message loop.
     pub fn handle_message_filter(
         hwnd: HWND,
         msg: &windows::Win32::UI::WindowsAndMessaging::MSG,
     ) -> bool {
-        if hwnd.0.is_null() {
+        if !Self::is_shell_window(hwnd) {
             return false;
         }
-        // SAFETY: Reading `GWLP_USERDATA` stored on our live shell `hwnd`.
+        // SAFETY: `is_shell_window` verified `hwnd` owns a live `WindowShell` instance.
         let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowShell;
         if ptr.is_null() {
             return false;
@@ -592,10 +682,12 @@ impl WindowShell {
         self.renderer.apply_dpi();
 
         apply_immersive_dark_title_bar(hwnd, self.dark_theme);
-        let _ = apply_mica_alt_backdrop(hwnd, self.dark_theme);
+        let mica_ok = apply_mica_alt_backdrop(hwnd, self.dark_theme);
+        self.renderer.set_mica_active(mica_ok);
         enable_native_dark_popup_menus(self.dark_theme);
         set_conflict_dialog_dark_theme(self.dark_theme);
         set_quick_actions_dark_theme(self.dark_theme);
+        self.reload_shortcuts_from_disk();
 
         // Rebind UIA state with live HWND now that `hwnd` is known.
         self.uia_snapshot = Arc::new(UiaTreeSnapshot::new(
@@ -631,6 +723,70 @@ impl WindowShell {
 
         self.chrome.initialize(hwnd);
         self.chrome.apply_theme(self.dark_theme);
+
+        let drop_hwnd_val = hwnd.0 as usize;
+        let drop_q = Arc::clone(&self.actions);
+        let dt = crate::features::OleDragDrop::create_file_drop_target(
+            Box::new(move |pt| {
+                let target_hwnd = HWND(drop_hwnd_val as *mut c_void);
+                if !WindowShell::is_shell_window(target_hwnd) {
+                    return String::new();
+                }
+                let mut payload = DropQueryPayload {
+                    pt,
+                    destination: String::new(),
+                };
+                // SAFETY: Synchronous STA UI-thread query against live `WindowShell`.
+                unsafe {
+                    let _ = SendMessageW(
+                        target_hwnd,
+                        K_WM_APP_QUERY_DROP_TARGET,
+                        Some(WPARAM(0)),
+                        Some(LPARAM(&raw mut payload as isize)),
+                    );
+                }
+                payload.destination
+            }),
+            Box::new(move |sources, effect, destination| {
+                if let Ok(mut guard) = drop_q.lock() {
+                    guard.push_back(ShellAction::DropFiles {
+                        sources,
+                        effect,
+                        destination,
+                    });
+                }
+                let target_hwnd = HWND(drop_hwnd_val as *mut c_void);
+                // SAFETY: Waking UI thread to enqueue dropped file operation.
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(target_hwnd),
+                        K_WM_APP_SHELL_ACTION,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }),
+            Some(Box::new(move |active, pt, effect| {
+                let target_hwnd = HWND(drop_hwnd_val as *mut c_void);
+                if !WindowShell::is_shell_window(target_hwnd) {
+                    return;
+                }
+                let payload = DropFeedbackPayload { active, pt, effect };
+                // SAFETY: Synchronous STA UI-thread drop-target visual feedback update.
+                unsafe {
+                    let _ = SendMessageW(
+                        target_hwnd,
+                        K_WM_APP_UPDATE_DROP_FEEDBACK,
+                        Some(WPARAM(0)),
+                        Some(LPARAM(&raw const payload as isize)),
+                    );
+                }
+            })),
+        );
+        // SAFETY: Registering `IDropTarget` for this STA shell window (revoked in `on_destroy`).
+        if unsafe { RegisterDragDrop(hwnd, &dt) }.is_ok() {
+            self.drop_target = Some(dt);
+        }
 
         // Recreate preview host targeting this live HWND and wire FileOperations pre-mutation hook.
         let bridge_hwnd = BridgeHwnd(hwnd.0 as isize);
@@ -1469,6 +1625,8 @@ impl WindowShell {
             ShellAction::PickStorageScope(pt) => self.show_storage_scope_menu(pt),
             ShellAction::SelectionChanged => {
                 self.update_inspector_selection();
+                self.refresh_uia_tree();
+                self.notify_uia_event(UiaEventKind::SelectionInvalidated);
                 self.request_repaint();
             }
             ShellAction::SortChanged(field, asc) => {
@@ -1478,6 +1636,8 @@ impl WindowShell {
                 FileListView::sort_items(&mut items, field, asc);
                 self.panes[pane_idx].file_list.set_sort(field, asc);
                 self.panes[pane_idx].file_list.set_items(items, true);
+                self.refresh_uia_tree();
+                self.notify_uia_event(UiaEventKind::StructureChanged);
                 self.request_repaint();
             }
             ShellAction::StartDrag(paths) => {
@@ -1494,6 +1654,42 @@ impl WindowShell {
                     }
                     let _ = crate::features::OleDragDrop::begin_file_drag(paths, state);
                 }
+            }
+            ShellAction::DropFiles {
+                sources,
+                effect,
+                destination,
+            } => {
+                self.sidebar.clear_drop_target();
+                self.panes[0].file_list.set_drop_target_index(None);
+                self.panes[1].file_list.set_drop_target_index(None);
+                let dest = if destination.is_empty() {
+                    self.active_directory_or_fallback()
+                } else {
+                    destination
+                };
+                if !sources.is_empty() && !dest.is_empty() && effect != 0 {
+                    let _ = DROPEFFECT_LINK;
+                    let kind = if (effect & DROPEFFECT_MOVE.0) != 0 {
+                        BridgeFileOpKind::Move
+                    } else {
+                        let _ = DROPEFFECT_COPY;
+                        BridgeFileOpKind::Copy
+                    };
+                    self.file_ops.enqueue(BridgeFileOpRequest {
+                        kind,
+                        sources,
+                        destination: dest,
+                        new_name: String::new(),
+                        recycle: true,
+                        record_history: true,
+                        clears_cut_clipboard: false,
+                        cut_clipboard_sequence: 0,
+                        undo_token: 0,
+                        batch_rename_pairs: Vec::new(),
+                    });
+                }
+                self.request_repaint();
             }
             ShellAction::FileContextMenu(hit_idx, pt, pane_idx) => {
                 let p_idx = pane_idx.min(1);
@@ -1749,6 +1945,7 @@ impl WindowShell {
         self.sidebar.set_active_destination(view_kind, &display_p);
         self.update_inspector_selection();
         self.refresh_uia_tree();
+        self.notify_uia_event(UiaEventKind::StructureChanged);
         self.request_repaint();
     }
 
@@ -1955,33 +2152,55 @@ impl WindowShell {
 
     fn execute_command_id(&mut self, id: &str) {
         match id {
-            "nav.back" => self.execute_action(ShellAction::Back),
-            "nav.forward" => self.execute_action(ShellAction::Forward),
-            "nav.up" => self.execute_action(ShellAction::Up),
-            "nav.refresh" => self.execute_action(ShellAction::Refresh),
-            "nav.home" => self.execute_action(ShellAction::NavigatePath("Home".to_owned())),
+            "nav.back" | "navigation.back" => self.execute_action(ShellAction::Back),
+            "nav.forward" | "navigation.forward" => self.execute_action(ShellAction::Forward),
+            "nav.up" | "navigation.up" => self.execute_action(ShellAction::Up),
+            "nav.refresh" | "navigation.refresh" => self.execute_action(ShellAction::Refresh),
+            "nav.home" | "navigation.home" => {
+                self.execute_action(ShellAction::NavigatePath("Home".to_owned()));
+            }
             "nav.this_pc" => self.execute_action(ShellAction::NavigatePath("This PC".to_owned())),
             "nav.gallery" => self.execute_action(ShellAction::NavigatePath("Gallery".to_owned())),
-            "nav.focus_address" => {
+            "nav.focus_address" | "navigation.focus-path" => {
                 let loc = location_of(self.workspace.active_context());
                 let p = display_path_for_location(&loc);
                 self.chrome.focus_address_bar(&p);
             }
-            "nav.focus_search" => self.chrome.focus_search_box(true),
-            "tabs.new" => self.execute_action(ShellAction::NewTab(None)),
-            "tabs.close" => {
+            "nav.focus_search" | "search.focus" => self.chrome.focus_search_box(true),
+            "tabs.new" | "navigation.new-tab" => self.execute_action(ShellAction::NewTab(None)),
+            "tabs.close" | "navigation.close-tab" => {
                 let idx = self.workspace.active_tab_index();
                 self.execute_action(ShellAction::CloseTab(idx));
             }
-            "tabs.reopen" => {
+            "navigation.next-tab" => {
+                let count = self.workspace.tab_count();
+                if count > 1 {
+                    let next = (self.workspace.active_tab_index() + 1) % count;
+                    self.execute_action(ShellAction::SelectTab(next));
+                }
+            }
+            "navigation.previous-tab" => {
+                let count = self.workspace.tab_count();
+                if count > 1 {
+                    let prev = (self.workspace.active_tab_index() + count - 1) % count;
+                    self.execute_action(ShellAction::SelectTab(prev));
+                }
+            }
+            "navigation.duplicate-tab" => {
+                let idx = self.workspace.active_tab_index();
+                if self.workspace.duplicate_tab(idx) {
+                    self.sync_ui_to_active_context(true);
+                }
+            }
+            "tabs.reopen" | "navigation.reopen-tab" => {
                 if self.workspace.reopen_closed_tab() {
                     self.sync_ui_to_active_context(true);
                 }
             }
-            "view.split_pane" | "view.toggle_split" => {
+            "view.split_pane" | "view.toggle_split" | "navigation.toggle-dual-pane" => {
                 self.execute_action(ShellAction::ToggleSplitPane);
             }
-            "view.details_pane" | "view.toggle_details_pane" => {
+            "view.details_pane" | "view.toggle_details_pane" | "view.toggle-details-pane" => {
                 self.execute_action(ShellAction::InspectorSetMode(
                     if self.inspector_mode == InspectorPaneMode::Details {
                         InspectorPaneMode::None
@@ -1999,23 +2218,59 @@ impl WindowShell {
                     },
                 ));
             }
-            "edit.copy" => self.copy_selection_to_clipboard(false),
-            "edit.cut" => self.copy_selection_to_clipboard(true),
-            "edit.paste" => self.paste_from_clipboard(),
-            "edit.rename" => self.begin_rename_or_batch(),
-            "edit.delete" => self.handle_chrome_command(ChromeCommandId::Delete),
-            "edit.undo" => {
+            "view.toggle-hidden" => {
+                self.settings.show_hidden_files = !self.settings.show_hidden_files;
+                let _ = save_settings(&self.settings);
+                self.execute_action(ShellAction::Refresh);
+            }
+            "edit.copy" | "file.copy" => self.copy_selection_to_clipboard(false),
+            "edit.cut" | "file.cut" => self.copy_selection_to_clipboard(true),
+            "edit.paste" | "file.paste" => self.paste_from_clipboard(),
+            "edit.rename" | "file.rename" => self.begin_rename_or_batch(),
+            "file.batch-rename" => {
+                let paths = self.active_selected_paths();
+                if paths.len() > 1 {
+                    let pairs = BatchRenameDialog::show(self.hwnd, &paths, self.dark_theme);
+                    if !pairs.is_empty() {
+                        self.file_ops.enqueue(BridgeFileOpRequest {
+                            kind: BridgeFileOpKind::BatchRename,
+                            sources: Vec::new(),
+                            destination: String::new(),
+                            new_name: String::new(),
+                            recycle: true,
+                            record_history: true,
+                            clears_cut_clipboard: false,
+                            cut_clipboard_sequence: 0,
+                            undo_token: 0,
+                            batch_rename_pairs: pairs,
+                        });
+                    }
+                }
+            }
+            "edit.delete" | "file.delete" => self.handle_chrome_command(ChromeCommandId::Delete),
+            "file.delete-permanently" => {
+                let paths = self.active_selected_paths();
+                if !paths.is_empty() {
+                    self.delete_paths(paths, false);
+                }
+            }
+            "edit.undo" | "file.undo" => {
                 if !self.file_ops.execute_undo() {
                     self.set_transient_status("Nothing to undo");
                 }
             }
-            "edit.select_all" => {
+            "edit.redo" | "file.redo" => {
+                if !self.file_ops.execute_redo() {
+                    self.set_transient_status("Nothing to redo");
+                }
+            }
+            "edit.select_all" | "selection.select-all" => {
                 let pane_idx = self.workspace.active_pane_index().min(1);
                 self.panes[pane_idx].file_list.select_all();
                 self.update_inspector_selection();
                 self.request_repaint();
             }
-            "file.new_folder" => self.create_new_folder_prompt(),
+            "file.new_folder" | "file.new-folder" => self.create_new_folder_prompt(),
             "file.new_window" => {
                 let loc = location_of(self.workspace.active_context());
                 let opt = if loc.path().is_empty() {
@@ -2025,14 +2280,27 @@ impl WindowShell {
                 };
                 let _ = Self::create(opt, SW_SHOW.0);
             }
-            "file.properties" => {
+            "file.properties" | "item.properties" => {
                 let paths = self.active_selected_paths();
                 if let Some(first) = paths.first() {
                     show_shell_properties(self.hwnd, first);
                 }
             }
-            "file.quick_look" => self.open_quick_look_for_path(None),
-            "file.open_terminal" => {
+            "item.open" => {
+                let pane_idx = self.workspace.active_pane_index().min(1);
+                if let Some(first) = self.panes[pane_idx]
+                    .file_list
+                    .selected_items()
+                    .into_iter()
+                    .next()
+                    .cloned()
+                {
+                    self.execute_action(ShellAction::OpenItem(first));
+                }
+            }
+            "item.copy-path" => self.copy_selected_paths_text(),
+            "file.quick_look" | "view.quick-look" => self.open_quick_look_for_path(None),
+            "file.open_terminal" | "item.open-terminal" => {
                 let dir = self.active_directory_or_fallback();
                 let _ = QuickActions::launch_terminal_here(self.hwnd, &dir, "");
             }
@@ -2040,9 +2308,29 @@ impl WindowShell {
                 let dir = self.active_directory_or_fallback();
                 self.open_disk_map(&dir, 0);
             }
-            "tools.storage_analysis" => {
+            "tools.storage_analysis" | "storage.analyze" => {
                 let dir = self.active_directory_or_fallback();
                 self.open_storage_analysis(&dir);
+            }
+            "app.toggle-theme" => {
+                self.settings.theme = if self.dark_theme {
+                    ThemePreference::Light
+                } else {
+                    ThemePreference::Dark
+                };
+                let _ = save_settings(&self.settings);
+                self.apply_settings_to_views();
+                self.request_repaint();
+            }
+            "app.command-palette" => {
+                let ctx = self.build_command_context();
+                if let Some(pal) = self.command_palette.as_mut() {
+                    if pal.is_visible() {
+                        pal.hide();
+                    } else {
+                        pal.show(ctx);
+                    }
+                }
             }
             "tools.settings" | "app.settings" => self.open_settings(),
             _ => {}
@@ -2058,6 +2346,42 @@ impl WindowShell {
                 GetKeyState(VK_MENU.0 as i32) < 0,
             )
         };
+
+        let mut mods = KeyModifiers::NONE;
+        if ctrl {
+            mods |= KeyModifiers::CONTROL;
+        }
+        if shift {
+            mods |= KeyModifiers::SHIFT;
+        }
+        if alt {
+            mods |= KeyModifiers::ALT;
+        }
+        let chord = KeyChord::new(vk, mods);
+        if let Some(binding) = self
+            .shortcuts
+            .find_by_chord(chord, ShortcutScope::Global)
+            .cloned()
+        {
+            self.execute_command_id(&binding.command_id);
+            return true;
+        }
+        if !is_edit_focused
+            && let Some(binding) = self
+                .shortcuts
+                .find_by_chord(chord, ShortcutScope::ActiveView)
+                .cloned()
+        {
+            if vk == VK_BACK.0
+                && self.panes[self.workspace.active_pane_index().min(1)]
+                    .file_list
+                    .has_active_type_ahead()
+            {
+                return false;
+            }
+            self.execute_command_id(&binding.command_id);
+            return true;
+        }
 
         if ctrl && shift && vk == b'2' as u16 {
             self.execute_action(ShellAction::ToggleSplitPane);
@@ -2204,6 +2528,10 @@ impl WindowShell {
         }
         if ctrl && vk == b'Z' as u16 {
             self.execute_command_id("edit.undo");
+            return true;
+        }
+        if ctrl && vk == b'Y' as u16 {
+            self.execute_command_id("edit.redo");
             return true;
         }
         if vk == VK_BACK.0
@@ -2495,8 +2823,8 @@ impl WindowShell {
             can_go_back: self.workspace.can_go_back(),
             can_go_forward: self.workspace.can_go_forward(),
             can_go_up: parent_navigation_path(loc.path()).is_some() || !loc.is_home(),
-            can_undo: !self.file_ops.undo_history_snapshot().is_empty(),
-            can_redo: false,
+            can_undo: self.file_ops.can_undo(),
+            can_redo: self.file_ops.can_redo(),
             can_paste: QuickActions::has_files_on_clipboard(self.hwnd),
             split_pane_active: self.workspace.is_dual_pane(),
             current_path: loc.path().to_owned(),
@@ -2511,10 +2839,12 @@ impl WindowShell {
         };
 
         apply_immersive_dark_title_bar(self.hwnd, self.dark_theme);
-        let _ = apply_mica_alt_backdrop(self.hwnd, self.dark_theme);
+        let mica_ok = apply_mica_alt_backdrop(self.hwnd, self.dark_theme);
+        self.renderer.set_mica_active(mica_ok);
         enable_native_dark_popup_menus(self.dark_theme);
         set_conflict_dialog_dark_theme(self.dark_theme);
         set_quick_actions_dark_theme(self.dark_theme);
+        self.reload_shortcuts_from_disk();
 
         self.chrome.apply_theme(self.dark_theme);
         if let Some(pal) = self.command_palette.as_mut() {
@@ -2539,6 +2869,28 @@ impl WindowShell {
             p.file_list.set_show_folder_size_bars(true);
             p.file_list.set_display_mode(display_mode);
         }
+    }
+
+    fn reload_shortcuts_from_disk(&mut self) {
+        let mut registry = CommandRegistry::new();
+        let _ = register_baseline_commands(&mut registry, &|_| noop_handler());
+        let mut map = ShortcutMap::new();
+        map.reset_defaults(&registry);
+
+        let mut loaded = false;
+        if let Some(path) = shortcut_settings_path()
+            && let Ok(json) = std::fs::read_to_string(path)
+        {
+            loaded = map.load_json_str(&json, &registry, |_| {});
+        }
+        if !loaded {
+            let legacy = load_legacy_shortcut_settings();
+            if !legacy.bindings.is_empty() {
+                let entries: Vec<(String, String)> = legacy.bindings.into_iter().collect();
+                let _ = map.import_legacy(&entries, &registry, |_| {});
+            }
+        }
+        self.shortcuts = map;
     }
 
     fn reload_settings_from_disk(&mut self) {
@@ -2800,15 +3152,23 @@ impl WindowShell {
         };
         let ctx: ID2D1DeviceContext = ctx_ref.clone();
 
-        // Clear with transparent alpha so DWMSBT_TABBEDWINDOW Mica Alt shines through!
-        // SAFETY: Clearing DirectComposition target before composing Fluent layers.
-        unsafe {
-            ctx.Clear(Some(&D2D1_COLOR_F {
+        // Clear transparent over DWMSBT_TABBEDWINDOW Mica Alt when active;
+        // otherwise paint solid fallback / High Contrast COLOR_WINDOW.
+        let clear_color = if system_high_contrast() {
+            sys_color_d2d(COLOR_WINDOW)
+        } else if !self.renderer.mica_active() {
+            to_d2d_color(theme.mica_fallback)
+        } else {
+            D2D1_COLOR_F {
                 r: 0.0,
                 g: 0.0,
                 b: 0.0,
                 a: 0.0,
-            }));
+            }
+        };
+        // SAFETY: Clearing DirectComposition target before composing Fluent layers.
+        unsafe {
+            ctx.Clear(Some(&clear_color));
         }
 
         if let Some(sb) = self.renderer.solid_brush(to_d2d_color(theme.mica_plate))
@@ -2990,6 +3350,7 @@ impl WindowShell {
             ExplorerViewKind::Folder | ExplorerViewKind::Search => {
                 let list_key = self.panes[pane_idx].file_list.collect_uia_nodes(
                     root_key,
+                    pane_idx as i32,
                     loc.path(),
                     &mut nodes,
                 );
@@ -3096,29 +3457,245 @@ impl WindowShell {
             .replace_tree(dpi_scale, root_desc, nodes, focus_key);
     }
 
+    fn notify_uia_event(&self, kind: UiaEventKind) {
+        if !self.uia_router.has_sink() {
+            return;
+        }
+        let loc = location_of(self.workspace.active_context());
+        let vk = location_to_view_kind(&loc);
+        let pane_idx = self.workspace.active_pane_index().min(1);
+        let row = self.panes[pane_idx]
+            .file_list
+            .focused_index()
+            .map_or(-1, |i| i as i32);
+        self.uia_router.notify(&UiaEventNotification {
+            kind,
+            pane: pane_idx as i32,
+            row,
+            home: vk == ExplorerViewKind::Home,
+            search: self.panes[pane_idx].search_state.active,
+            treemap: matches!(
+                vk,
+                ExplorerViewKind::DiskMap | ExplorerViewKind::StorageAnalysis
+            ),
+            ..Default::default()
+        });
+    }
+
     fn process_uia_mutations(&mut self) {
         let muts = self.uia_channel.drain();
+        if muts.is_empty() {
+            return;
+        }
+        let tabs = self.build_tab_infos();
+        let mut any_changed = false;
+        let mut last_event: Option<UiaEventKind> = None;
+
         for m in muts {
-            if let UiaQueuedMutation::Node { key, kind } = m {
-                match (key.namespace, kind) {
-                    (UiaSurfaceNamespace::Chrome, UiaNodeMutationKind::Invoke) => {
-                        self.request_repaint();
+            match m {
+                UiaQueuedMutation::Browse(req) => {
+                    let pane = (req.pane.max(0) as usize).min(1);
+                    let target_idx = self.panes[pane]
+                        .file_list
+                        .index_for_uia_identity(req.item_hash)
+                        .or_else(|| (req.row >= 0).then_some(req.row as usize));
+                    if let Some(idx) = target_idx {
+                        match req.kind {
+                            ff_ui_core::uia::UiaBrowseActionKind::Select => {
+                                self.panes[pane].file_list.select_index(idx, true);
+                                last_event = Some(UiaEventKind::SelectionInvalidated);
+                            }
+                            ff_ui_core::uia::UiaBrowseActionKind::AddSelection => {
+                                self.panes[pane].file_list.add_to_selection(idx);
+                                last_event = Some(UiaEventKind::ElementAddedToSelection);
+                            }
+                            ff_ui_core::uia::UiaBrowseActionKind::RemoveSelection => {
+                                self.panes[pane].file_list.remove_from_selection(idx);
+                                last_event = Some(UiaEventKind::ElementRemovedFromSelection);
+                            }
+                            ff_ui_core::uia::UiaBrowseActionKind::FocusItem => {
+                                self.focus_region = if pane == 1 {
+                                    FocusRegion::SplitRightView
+                                } else {
+                                    FocusRegion::CenterView
+                                };
+                                self.panes[pane].file_list.set_focus_index(idx);
+                                last_event = Some(UiaEventKind::FocusChanged);
+                            }
+                            ff_ui_core::uia::UiaBrowseActionKind::ScrollItem => {
+                                self.panes[pane].file_list.ensure_index_visible(idx);
+                            }
+                            ff_ui_core::uia::UiaBrowseActionKind::Invoke => {
+                                self.panes[pane].file_list.invoke_index(idx);
+                                last_event = Some(UiaEventKind::Invoked);
+                            }
+                            ff_ui_core::uia::UiaBrowseActionKind::FocusRoot
+                            | ff_ui_core::uia::UiaBrowseActionKind::FocusColumn
+                            | ff_ui_core::uia::UiaBrowseActionKind::FocusPane => {
+                                self.focus_region = if pane == 1 {
+                                    FocusRegion::SplitRightView
+                                } else {
+                                    FocusRegion::CenterView
+                                };
+                                last_event = Some(UiaEventKind::FocusChanged);
+                            }
+                        }
+                        any_changed = true;
                     }
-                    (UiaSurfaceNamespace::Browse, UiaNodeMutationKind::Invoke) => {
-                        let pane_idx = self.workspace.active_pane_index().min(1);
-                        if let Some(first) = self.panes[pane_idx]
-                            .file_list
-                            .selected_items()
-                            .into_iter()
-                            .next()
-                            .cloned()
+                }
+                UiaQueuedMutation::Home(req) => match req.kind {
+                    ff_ui_core::uia::UiaHomeActionKind::InvokeItem => {
+                        if self
+                            .home_view
+                            .invoke_uia_item(req.section_kind, req.index_in_section)
                         {
-                            self.execute_action(ShellAction::OpenItem(first));
+                            last_event = Some(UiaEventKind::Invoked);
+                            any_changed = true;
                         }
                     }
-                    _ => {}
+                    ff_ui_core::uia::UiaHomeActionKind::ClearSection => {
+                        any_changed = true;
+                    }
+                },
+                UiaQueuedMutation::List {
+                    index,
+                    identity,
+                    action,
+                } => {
+                    let pane_idx = self.workspace.active_pane_index().min(1);
+                    let target = self.panes[pane_idx]
+                        .file_list
+                        .index_for_uia_identity(identity)
+                        .or(Some(index));
+                    if let Some(idx) = target {
+                        match action {
+                            0 => {
+                                self.panes[pane_idx].file_list.select_index(idx, true);
+                                last_event = Some(UiaEventKind::SelectionInvalidated);
+                            }
+                            1 => {
+                                self.panes[pane_idx].file_list.remove_from_selection(idx);
+                                last_event = Some(UiaEventKind::ElementRemovedFromSelection);
+                            }
+                            2 => {
+                                self.panes[pane_idx].file_list.set_focus_index(idx);
+                                last_event = Some(UiaEventKind::FocusChanged);
+                            }
+                            3 => self.panes[pane_idx].file_list.ensure_index_visible(idx),
+                            _ => {
+                                self.panes[pane_idx].file_list.invoke_index(idx);
+                                last_event = Some(UiaEventKind::Invoked);
+                            }
+                        }
+                        any_changed = true;
+                    }
                 }
+                UiaQueuedMutation::ListHeader { index, .. } => {
+                    let pane_idx = self.workspace.active_pane_index().min(1);
+                    self.panes[pane_idx].file_list.sort_by_column_index(index);
+                    last_event = Some(UiaEventKind::Invoked);
+                    any_changed = true;
+                }
+                UiaQueuedMutation::Node { key, kind } => match key.namespace {
+                    UiaSurfaceNamespace::Root => {
+                        if kind == UiaNodeMutationKind::SetFocus && !self.hwnd.0.is_null() {
+                            // SAFETY: Focusing root window on UIA SetFocus.
+                            unsafe {
+                                let _ = SetFocus(Some(self.hwnd));
+                            }
+                            last_event = Some(UiaEventKind::FocusChanged);
+                            any_changed = true;
+                        }
+                    }
+                    UiaSurfaceNamespace::Chrome => {
+                        if self.chrome.handle_uia_action(key.item_hash, &tabs, kind) {
+                            last_event = Some(UiaEventKind::Invoked);
+                            any_changed = true;
+                        }
+                    }
+                    UiaSurfaceNamespace::Sidebar => {
+                        if kind == UiaNodeMutationKind::SetFocus {
+                            self.focus_region = FocusRegion::Sidebar;
+                        }
+                        if self.sidebar.handle_uia_action(key.item_hash, kind) {
+                            last_event = Some(match kind {
+                                UiaNodeMutationKind::Expand | UiaNodeMutationKind::Collapse => {
+                                    UiaEventKind::StructureChanged
+                                }
+                                UiaNodeMutationKind::SetFocus => UiaEventKind::FocusChanged,
+                                UiaNodeMutationKind::Select => UiaEventKind::SelectionInvalidated,
+                                _ => UiaEventKind::Invoked,
+                            });
+                            any_changed = true;
+                        }
+                    }
+                    UiaSurfaceNamespace::Browse => {
+                        let pane_idx = self.workspace.active_pane_index().min(1);
+                        if let Some(idx) = self.panes[pane_idx]
+                            .file_list
+                            .index_for_uia_identity(key.item_hash)
+                        {
+                            match kind {
+                                UiaNodeMutationKind::Select => {
+                                    self.panes[pane_idx].file_list.select_index(idx, true);
+                                    last_event = Some(UiaEventKind::SelectionInvalidated);
+                                }
+                                UiaNodeMutationKind::AddToSelection => {
+                                    self.panes[pane_idx].file_list.add_to_selection(idx);
+                                    last_event = Some(UiaEventKind::ElementAddedToSelection);
+                                }
+                                UiaNodeMutationKind::RemoveFromSelection => {
+                                    self.panes[pane_idx].file_list.remove_from_selection(idx);
+                                    last_event = Some(UiaEventKind::ElementRemovedFromSelection);
+                                }
+                                UiaNodeMutationKind::ScrollIntoView => {
+                                    self.panes[pane_idx].file_list.ensure_index_visible(idx);
+                                }
+                                UiaNodeMutationKind::SetFocus => {
+                                    self.panes[pane_idx].file_list.set_focus_index(idx);
+                                    last_event = Some(UiaEventKind::FocusChanged);
+                                }
+                                UiaNodeMutationKind::Invoke | UiaNodeMutationKind::Expand => {
+                                    self.panes[pane_idx].file_list.invoke_index(idx);
+                                    last_event = Some(UiaEventKind::Invoked);
+                                }
+                                UiaNodeMutationKind::Collapse => {}
+                            }
+                            any_changed = true;
+                        }
+                    }
+                    UiaSurfaceNamespace::Home => {
+                        let handled = self.home_view.handle_uia_action(key.scope_hash, kind)
+                            || self.this_pc_view.handle_uia_action(key.scope_hash, kind)
+                            || self.gallery_view.handle_uia_action(key.scope_hash, kind);
+                        if handled {
+                            last_event = Some(UiaEventKind::Invoked);
+                            any_changed = true;
+                        }
+                    }
+                    UiaSurfaceNamespace::Inspector => {
+                        if self.inspector.handle_uia_action(key.scope_hash, kind) {
+                            last_event = Some(UiaEventKind::Invoked);
+                            any_changed = true;
+                        }
+                    }
+                    UiaSurfaceNamespace::Treemap => {
+                        if kind == UiaNodeMutationKind::SetFocus {
+                            self.focus_region = FocusRegion::CenterView;
+                            last_event = Some(UiaEventKind::FocusChanged);
+                            any_changed = true;
+                        }
+                    }
+                },
             }
+        }
+        self.drain_actions();
+        if any_changed {
+            self.refresh_uia_tree();
+            if let Some(ev) = last_event {
+                self.notify_uia_event(ev);
+            }
+            self.request_repaint();
         }
     }
 
@@ -3152,6 +3729,16 @@ impl WindowShell {
     }
 
     fn on_destroy(&mut self) {
+        if !self.hwnd.0.is_null() {
+            // SAFETY: Revoking OLE drop target and timers on `WM_DESTROY`.
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), K_TIMER_NOTICE_CLEAR);
+                let _ = KillTimer(Some(self.hwnd), K_TIMER_MARQUEE_SCROLL);
+                let _ = RevokeDragDrop(self.hwnd);
+            }
+        }
+        self.marquee_timer_active = false;
+        self.drop_target = None;
         self.preview_host.clear();
         self.scanner.cancel_and_wait();
         self.archive_worker.cancel_and_join();
@@ -3162,6 +3749,22 @@ impl WindowShell {
         if let Some(tc) = self.thumbnail_cache.as_ref() {
             tc.flush();
         }
+        self.icon_cache = None;
+        self.thumbnail_cache = None;
+        self.command_palette = None;
+        self.settings_dialog = None;
+        self.inspector.clear_preview_bitmap();
+        self.disk_map.clear_device_resources();
+        self.storage_analysis.clear_device_resources();
+        if let Some(ctx) = self.renderer.device_context() {
+            // SAFETY: Detaching D2D target bitmap and flushing GPU commands before renderer drop.
+            unsafe {
+                ctx.SetTarget(None);
+                let _ = ctx.Flush(None, None);
+            }
+        }
+        self.renderer.trim_memory();
+        self.renderer = D2DRenderer::new();
         self.chrome.shutdown();
         self.file_ops.stop();
         self.engine.stop();
@@ -3504,15 +4107,42 @@ impl WindowShell {
     ) -> LRESULT {
         if msg == WM_NCCREATE {
             let cs = lparam.0 as *const CREATESTRUCTW;
-            if !cs.is_null() {
+            let raw_ptr = if !cs.is_null() {
                 // SAFETY: `lpCreateParams` holds `Box<WindowShell>` raw pointer passed from `CreateWindowExW`.
-                let ptr = unsafe { (*cs).lpCreateParams as isize };
+                unsafe { (*cs).lpCreateParams as isize }
+            } else {
+                0
+            };
+            if raw_ptr != 0 {
+                UNADOPTED_SHELL_PTRS.with(|set| {
+                    set.borrow_mut().remove(&(raw_ptr as usize));
+                });
+                LIVE_SHELL_HWNDS.with(|set| {
+                    set.borrow_mut().insert(hwnd.0 as isize);
+                });
                 // SAFETY: Storing `WindowShell` pointer on the window instance.
                 unsafe {
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr);
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_ptr);
                 }
             }
             // SAFETY: Forwarding `WM_NCCREATE` to default proc.
+            let res = unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            if res.0 == 0 && raw_ptr != 0 {
+                LIVE_SHELL_HWNDS.with(|set| {
+                    set.borrow_mut().remove(&(hwnd.0 as isize));
+                });
+                // SAFETY: `WM_NCCREATE` failed before `WM_NCDESTROY` will ever fire; reclaim `Box`.
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    drop(Box::from_raw(raw_ptr as *mut WindowShell));
+                }
+            }
+            return res;
+        }
+
+        let in_live = LIVE_SHELL_HWNDS.with(|set| set.borrow().contains(&(hwnd.0 as isize)));
+        if !in_live {
+            // SAFETY: Window is not in `LIVE_SHELL_HWNDS` (already torn down or unowned).
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
 
@@ -3527,6 +4157,9 @@ impl WindowShell {
         let shell = unsafe { &mut *ptr };
 
         if msg == WM_NCDESTROY {
+            LIVE_SHELL_HWNDS.with(|set| {
+                set.borrow_mut().remove(&(hwnd.0 as isize));
+            });
             // SAFETY: Clearing `GWLP_USERDATA` and reclaiming `Box<WindowShell>` once destroyed.
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -3649,7 +4282,7 @@ impl WindowShell {
                 self.request_repaint();
                 LRESULT(0)
             }
-            WM_THEMECHANGED | WM_SETTINGCHANGE => {
+            WM_THEMECHANGED | WM_SETTINGCHANGE | WM_SYSCOLORCHANGE => {
                 self.apply_settings_to_views();
                 self.request_repaint();
                 LRESULT(0)
@@ -3783,6 +4416,15 @@ impl WindowShell {
                             .on_mouse_move(x, y, self.current_rects.inspector);
                     }
                 }
+                let marquee_active = self.panes[0].file_list.is_marquee_or_scrollbar_dragging()
+                    || self.panes[1].file_list.is_marquee_or_scrollbar_dragging();
+                if marquee_active && !self.marquee_timer_active {
+                    // SAFETY: Starting periodic marquee auto-scroll timer while dragging.
+                    unsafe {
+                        let _ = SetTimer(Some(hwnd), K_TIMER_MARQUEE_SCROLL, 30, None);
+                    }
+                    self.marquee_timer_active = true;
+                }
                 self.drain_actions();
                 if repaint {
                     self.request_repaint();
@@ -3910,6 +4552,13 @@ impl WindowShell {
                 // SAFETY: Releasing pointer capture on mouse button release.
                 unsafe {
                     let _ = ReleaseCapture();
+                }
+                if self.marquee_timer_active {
+                    // SAFETY: Stopping marquee auto-scroll timer on button release.
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), K_TIMER_MARQUEE_SCROLL);
+                    }
+                    self.marquee_timer_active = false;
                 }
                 self.splitter_dragging = None;
                 let (x, y) = self.dip_from_lparam(lparam);
@@ -4199,6 +4848,16 @@ impl WindowShell {
                 if wparam.0 == K_TIMER_NOTICE_CLEAR {
                     self.transient_status.clear();
                     self.request_repaint();
+                } else if wparam.0 == K_TIMER_MARQUEE_SCROLL {
+                    let pane_idx = self.workspace.active_pane_index().min(1);
+                    let bounds = self.active_pane_rect(pane_idx);
+                    if self.panes[pane_idx]
+                        .file_list
+                        .tick_marquee_auto_scroll(bounds)
+                    {
+                        self.update_inspector_selection();
+                        self.request_repaint();
+                    }
                 }
                 LRESULT(0)
             }
@@ -4446,6 +5105,124 @@ impl WindowShell {
                 self.drain_actions();
                 LRESULT(0)
             }
+            K_WM_APP_CHROME_EDIT_ACTION => {
+                self.chrome.process_pending_edit_actions();
+                self.drain_actions();
+                LRESULT(0)
+            }
+            K_WM_APP_RENAME_EDIT_ACTION => {
+                self.panes[0].file_list.process_pending_rename_actions();
+                self.panes[1].file_list.process_pending_rename_actions();
+                self.drain_actions();
+                LRESULT(0)
+            }
+            K_WM_APP_QUERY_DROP_TARGET => {
+                if lparam.0 != 0 {
+                    // SAFETY: Synchronous UI-thread pointer to `DropQueryPayload` on caller's stack.
+                    let payload = unsafe { &mut *(lparam.0 as *mut DropQueryPayload) };
+                    let mut pt = POINT {
+                        x: payload.pt.x,
+                        y: payload.pt.y,
+                    };
+                    // SAFETY: Translating screen drag point into client coordinates.
+                    unsafe {
+                        let _ = ScreenToClient(hwnd, &mut pt);
+                    }
+                    let scale = self.renderer.dpi_scale().max(1.0);
+                    let x = pt.x as f32 / scale;
+                    let y = pt.y as f32 / scale;
+                    if point_in_rect(self.current_rects.sidebar, x, y) {
+                        payload.destination =
+                            self.sidebar
+                                .hit_test_drop_path(x, y, self.current_rects.sidebar);
+                    } else if self.workspace.is_dual_pane()
+                        && point_in_rect(self.right_pane_rect, x, y)
+                    {
+                        payload.destination = self.panes[1]
+                            .file_list
+                            .hit_test_drop_folder(x, y, self.right_pane_rect)
+                            .and_then(|idx| {
+                                self.panes[1]
+                                    .file_list
+                                    .items()
+                                    .get(idx)
+                                    .map(|it| it.full_path.clone())
+                            })
+                            .unwrap_or_else(|| self.panes[1].current_loaded_path.clone());
+                    } else if point_in_rect(self.left_pane_rect, x, y) {
+                        payload.destination = self.panes[0]
+                            .file_list
+                            .hit_test_drop_folder(x, y, self.left_pane_rect)
+                            .and_then(|idx| {
+                                self.panes[0]
+                                    .file_list
+                                    .items()
+                                    .get(idx)
+                                    .map(|it| it.full_path.clone())
+                            })
+                            .unwrap_or_else(|| self.panes[0].current_loaded_path.clone());
+                    }
+                }
+                LRESULT(0)
+            }
+            K_WM_APP_UPDATE_DROP_FEEDBACK => {
+                if lparam.0 != 0 {
+                    // SAFETY: Synchronous UI-thread pointer to `DropFeedbackPayload` on caller's stack.
+                    let fb = unsafe { &*(lparam.0 as *const DropFeedbackPayload) };
+                    if !fb.active || fb.effect == 0 {
+                        self.sidebar.clear_drop_target();
+                        self.panes[0].file_list.set_drop_target_index(None);
+                        self.panes[1].file_list.set_drop_target_index(None);
+                    } else {
+                        let mut pt = POINT {
+                            x: fb.pt.x,
+                            y: fb.pt.y,
+                        };
+                        // SAFETY: Translating screen drag point into client coordinates.
+                        unsafe {
+                            let _ = ScreenToClient(hwnd, &mut pt);
+                        }
+                        let scale = self.renderer.dpi_scale().max(1.0);
+                        let x = pt.x as f32 / scale;
+                        let y = pt.y as f32 / scale;
+                        if point_in_rect(self.current_rects.sidebar, x, y) {
+                            let _ = self.sidebar.set_drop_target_point(
+                                x,
+                                y,
+                                self.current_rects.sidebar,
+                            );
+                            self.panes[0].file_list.set_drop_target_index(None);
+                            self.panes[1].file_list.set_drop_target_index(None);
+                        } else if self.workspace.is_dual_pane()
+                            && point_in_rect(self.right_pane_rect, x, y)
+                        {
+                            self.sidebar.clear_drop_target();
+                            self.panes[0].file_list.set_drop_target_index(None);
+                            let idx = self.panes[1].file_list.hit_test_drop_folder(
+                                x,
+                                y,
+                                self.right_pane_rect,
+                            );
+                            self.panes[1].file_list.set_drop_target_index(idx);
+                        } else if point_in_rect(self.left_pane_rect, x, y) {
+                            self.sidebar.clear_drop_target();
+                            self.panes[1].file_list.set_drop_target_index(None);
+                            let idx = self.panes[0].file_list.hit_test_drop_folder(
+                                x,
+                                y,
+                                self.left_pane_rect,
+                            );
+                            self.panes[0].file_list.set_drop_target_index(idx);
+                        } else {
+                            self.sidebar.clear_drop_target();
+                            self.panes[0].file_list.set_drop_target_index(None);
+                            self.panes[1].file_list.set_drop_target_index(None);
+                        }
+                    }
+                    self.request_repaint();
+                }
+                LRESULT(0)
+            }
             WM_CLOSE => {
                 self.close_window();
                 LRESULT(0)
@@ -4549,6 +5326,15 @@ fn convert_surface_nodes(
             is_selected: n.selected,
             supports_invoke: n.control_type == UIA_CONTROL_BUTTON
                 || n.control_type == UIA_CONTROL_LIST_ITEM,
+            supports_scroll_item: true,
+            supports_expand_collapse: n.has_expand_collapse,
+            expand_collapse_state: if !n.has_expand_collapse {
+                ExpandCollapseState_LeafNode
+            } else if n.expanded {
+                ExpandCollapseState_Expanded
+            } else {
+                ExpandCollapseState_Collapsed
+            },
             parent,
             children: children_map.remove(&n.key).unwrap_or_default(),
             action_binding: UiaActionBinding::NodeOnly,
@@ -4573,5 +5359,131 @@ fn show_shell_properties(owner: HWND, path: &str) {
             PCWSTR::null(),
             SW_SHOW,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ff_ui_win32::guards::OleInitGuard;
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SW_HIDE, SW_SHOWNOACTIVATE,
+        TranslateMessage,
+    };
+
+    fn current_handle_count() -> u32 {
+        let mut count = 0u32;
+        // SAFETY: Querying current process kernel handle count.
+        unsafe {
+            let _ = GetProcessHandleCount(GetCurrentProcess(), &mut count);
+        }
+        count
+    }
+
+    fn pump_pending_messages() {
+        let mut msg = MSG::default();
+        for _ in 0..256 {
+            // SAFETY: Draining queued thread messages without blocking.
+            if !unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() } {
+                break;
+            }
+            // SAFETY: Translating and dispatching queued thread message.
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                let _ = DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    #[test]
+    fn handle_filter_rejects_foreign_or_null_hwnd_without_crash() {
+        let msg = MSG::default();
+        assert!(!WindowShell::handle_message_filter(HWND::default(), &msg));
+        assert!(!WindowShell::is_shell_window(HWND::default()));
+        assert!(!WindowShell::handle_message_filter(
+            HWND(0xDEADusize as *mut c_void),
+            &msg
+        ));
+    }
+
+    #[test]
+    fn window_shell_steady_state_paint_and_lifecycle_handles() {
+        let _ole = OleInitGuard::new();
+
+        // 1) IconCache resolve + drop across 20 cycles must not leak handles.
+        {
+            let mut h5 = 0u32;
+            for cycle in 0..20 {
+                if cycle == 5 {
+                    h5 = current_handle_count();
+                }
+                let ic = IconCache::new(HWND::default());
+                ic.prefetch(super::super::icon_cache::K_FOLDER_ICON_KEY);
+                ic.prefetch("txt");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                drop(ic);
+            }
+            let h20 = current_handle_count();
+            assert!(
+                h20 as i64 - h5 as i64 <= 0,
+                "IconCache leaked handles: h5={h5}, h20={h20}"
+            );
+        }
+
+        // 2) Live WindowShell executing 25 full `WM_PAINT` cycles must not leak handles.
+        {
+            let hwnd = WindowShell::create(Some("Home"), SW_SHOWNOACTIVATE.0)
+                .expect("WindowShell::create");
+            let mut h5 = 0u32;
+            for paint in 0..25 {
+                if paint == 5 {
+                    h5 = current_handle_count();
+                }
+                // SAFETY: Triggering full `WM_PAINT` (`render_frame`) on live `WindowShell`.
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    let _ = SendMessageW(hwnd, WM_PAINT, Some(WPARAM(0)), Some(LPARAM(0)));
+                }
+                pump_pending_messages();
+            }
+            let h25 = current_handle_count();
+            assert!(
+                h25 as i64 - h5 as i64 <= 0,
+                "Steady-state WM_PAINT leaked handles: h5={h5}, h25={h25}"
+            );
+            // SAFETY: Destroying test shell window cleanly.
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                let _ = DestroyWindow(hwnd);
+            }
+            pump_pending_messages();
+            assert!(!WindowShell::is_shell_window(hwnd));
+        }
+
+        // 3) WindowShell create + close across 20 cycles must not leak handles.
+        {
+            let mut h5 = 0u32;
+            for cycle in 0..20 {
+                if cycle == 5 {
+                    h5 = current_handle_count();
+                }
+                let hwnd =
+                    WindowShell::create(Some("Home"), SW_HIDE.0).expect("WindowShell::create");
+                assert!(WindowShell::is_shell_window(hwnd));
+                pump_pending_messages();
+                // SAFETY: Destroying test shell window cleanly.
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                pump_pending_messages();
+                assert!(!WindowShell::is_shell_window(hwnd));
+            }
+            let h20 = current_handle_count();
+            assert!(
+                h20 as i64 - h5 as i64 <= 0,
+                "WindowShell create+close leaked handles: h5={h5}, h20={h20}"
+            );
+        }
     }
 }

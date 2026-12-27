@@ -150,6 +150,7 @@ impl JsonValue {
 }
 
 struct JsonReader<'a> {
+    text: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
@@ -157,6 +158,7 @@ struct JsonReader<'a> {
 impl<'a> JsonReader<'a> {
     fn parse(text: &'a str) -> Option<JsonValue> {
         let mut reader = Self {
+            text,
             bytes: text.as_bytes(),
             pos: 0,
         };
@@ -192,7 +194,7 @@ impl<'a> JsonReader<'a> {
     }
 
     fn take_literal(&mut self, lit: &[u8]) -> bool {
-        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
+        if self.bytes[self.pos..].starts_with(lit) {
             self.pos += lit.len();
             true
         } else {
@@ -201,7 +203,7 @@ impl<'a> JsonReader<'a> {
     }
 
     fn read_hex4(&mut self) -> Option<u16> {
-        let slice = self.bytes.get(self.pos..self.pos + 4)?;
+        let slice = self.bytes.get(self.pos..)?.get(..4)?;
         let mut val = 0u16;
         for &b in slice {
             let nibble = match b {
@@ -222,20 +224,26 @@ impl<'a> JsonReader<'a> {
         }
         let mut out = String::new();
         while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
+            let start = self.pos;
+            while let Some(&b) = self.bytes.get(self.pos) {
+                if b == b'"' || b == b'\\' || b < 0x20 {
+                    break;
+                }
+                self.pos += 1;
+            }
+            if self.pos > start {
+                // SAFETY/invariant: `self.text` is valid UTF-8 and both `start` and
+                // `self.pos` stop only on ASCII bytes (`< 0x80`), which are always
+                // valid UTF-8 char boundaries.
+                out.push_str(&self.text[start..self.pos]);
+            }
+            let &b = self.bytes.get(self.pos)?;
             if b == b'"' {
                 self.pos += 1;
                 return Some(out);
             }
             if b < 0x20 {
                 return None;
-            }
-            if b != b'\\' {
-                let s = std::str::from_utf8(&self.bytes[self.pos..]).ok()?;
-                let ch = s.chars().next()?;
-                out.push(ch);
-                self.pos += ch.len_utf8();
-                continue;
             }
             self.pos += 1;
             let esc = *self.bytes.get(self.pos)?;

@@ -15,6 +15,60 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 const K_MAX_METADATA_LISTING_BYTES: usize = 32 * 1024 * 1024;
 const K_COPY_CHUNK_BYTES: usize = 64 * 1024;
+const K_MAX_EXTRACT_BYTES: u64 = 512 * 1024 * 1024;
+const K_BOMB_RATIO_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
+const K_MAX_BOMB_RATIO: u64 = 100;
+
+struct ExtractBudget {
+    compressed_bytes: u64,
+    extracted_bytes: u64,
+}
+
+impl ExtractBudget {
+    fn new(compressed_bytes: u64) -> Self {
+        Self {
+            compressed_bytes,
+            extracted_bytes: 0,
+        }
+    }
+
+    fn record_bytes(&mut self, added: u64) -> Result<(), String> {
+        self.extracted_bytes = self
+            .extracted_bytes
+            .checked_add(added)
+            .ok_or_else(|| "Archive uncompressed size overflowed safety limit.".to_owned())?;
+        if self.extracted_bytes > K_MAX_EXTRACT_BYTES {
+            return Err("Archive extraction exceeds 512 MiB safety limit.".to_owned());
+        }
+        if self.extracted_bytes > K_BOMB_RATIO_THRESHOLD_BYTES
+            && self.extracted_bytes > self.compressed_bytes.saturating_mul(K_MAX_BOMB_RATIO)
+        {
+            return Err("Archive blocked by decompression bomb ratio guard.".to_owned());
+        }
+        Ok(())
+    }
+}
+
+fn copy_cancellable_bounded<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    cancelled: &AtomicBool,
+    budget: &mut ExtractBudget,
+) -> Result<(), String> {
+    let mut buf = [0u8; K_COPY_CHUNK_BYTES];
+    loop {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("Operation cancelled.".to_owned());
+        }
+        let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        budget.record_bytes(n as u64)?;
+        writer.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
 
 /// Completion payload emitted by asynchronous archive operations.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -268,12 +322,14 @@ fn extract_zip_sync(
     archive_path: &Path,
     extract_dir: &Path,
     cancelled: &AtomicBool,
+    compressed_bytes: u64,
 ) -> Result<usize, String> {
     let file = File::open(archive_path).map_err(|e| e.to_string())?;
     let mut archive = ZipArchive::new(BufReader::new(file)).map_err(|e| e.to_string())?;
 
-    // First pass: validate all entries against Zip-Slip and bound total listing metadata.
+    // First pass: validate all entries against Zip-Slip, total listing metadata, and declared size/ratio bounds.
     let mut total_name_bytes = 0usize;
+    let mut declared_budget = ExtractBudget::new(compressed_bytes);
     let mut validated: Vec<(usize, PathBuf, bool)> = Vec::with_capacity(archive.len());
     for i in 0..archive.len() {
         if cancelled.load(Ordering::Relaxed) {
@@ -290,12 +346,16 @@ fn extract_zip_sync(
             return Err(format!("Refusing symlink entry in archive: {raw_name}"));
         }
         let is_dir = entry.is_dir();
+        if !is_dir {
+            declared_budget.record_bytes(entry.size())?;
+        }
         if !rel.as_os_str().is_empty() {
             validated.push((i, rel, is_dir));
         }
     }
 
     fs::create_dir_all(extract_dir).map_err(|e| e.to_string())?;
+    let mut runtime_budget = ExtractBudget::new(compressed_bytes);
     let mut extracted = 0usize;
     for (idx, rel, is_dir) in validated {
         if cancelled.load(Ordering::Relaxed) {
@@ -312,7 +372,7 @@ fn extract_zip_sync(
         }
         let mut entry = archive.by_index(idx).map_err(|e| e.to_string())?;
         let mut out = File::create(&target).map_err(|e| e.to_string())?;
-        copy_cancellable(&mut entry, &mut out, cancelled)?;
+        copy_cancellable_bounded(&mut entry, &mut out, cancelled, &mut runtime_budget)?;
         extracted += 1;
     }
 
@@ -323,9 +383,11 @@ fn extract_tar_reader<R: Read>(
     mut archive: tar::Archive<R>,
     extract_dir: &Path,
     cancelled: &AtomicBool,
+    compressed_bytes: u64,
 ) -> Result<usize, String> {
     fs::create_dir_all(extract_dir).map_err(|e| e.to_string())?;
     let mut total_name_bytes = 0usize;
+    let mut budget = ExtractBudget::new(compressed_bytes);
     let mut extracted = 0usize;
     let entries = archive.entries().map_err(|e| e.to_string())?;
     for entry_res in entries {
@@ -359,7 +421,7 @@ fn extract_tar_reader<R: Read>(
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
             let mut out = File::create(&target).map_err(|e| e.to_string())?;
-            copy_cancellable(&mut entry, &mut out, cancelled)?;
+            copy_cancellable_bounded(&mut entry, &mut out, cancelled, &mut budget)?;
             extracted += 1;
         }
     }
@@ -390,11 +452,13 @@ pub fn extract_archive_sync(
         };
     }
 
+    let compressed_bytes = fs::metadata(src).map_or(0, |m| m.len());
     let lower = archive_path.to_ascii_lowercase();
     let base_stem = if lower.ends_with(".tar.gz") {
         src.file_name()
             .and_then(|s| s.to_str())
-            .and_then(|s| s.strip_suffix(".tar.gz"))
+            .and_then(|s| s.get(..s.len().saturating_sub(".tar.gz".len())))
+            .filter(|s| !s.is_empty())
             .unwrap_or("Extracted")
             .to_owned()
     } else {
@@ -411,19 +475,25 @@ pub fn extract_archive_sync(
         || lower.ends_with(".nupkg")
         || lower.ends_with(".whl")
     {
-        extract_zip_sync(src, &extract_dir, cancelled)
+        extract_zip_sync(src, &extract_dir, cancelled, compressed_bytes)
     } else if lower.ends_with(".tar") {
         File::open(src).map_err(|e| e.to_string()).and_then(|f| {
             extract_tar_reader(
                 tar::Archive::new(BufReader::new(f)),
                 &extract_dir,
                 cancelled,
+                compressed_bytes,
             )
         })
     } else if lower.ends_with(".tgz") || lower.ends_with(".tar.gz") {
         File::open(src).map_err(|e| e.to_string()).and_then(|f| {
             let gz = GzDecoder::new(BufReader::new(f));
-            extract_tar_reader(tar::Archive::new(gz), &extract_dir, cancelled)
+            extract_tar_reader(
+                tar::Archive::new(gz),
+                &extract_dir,
+                cancelled,
+                compressed_bytes,
+            )
         })
     } else if lower.ends_with(".gz") {
         File::open(src).map_err(|e| e.to_string()).and_then(|f| {
@@ -438,7 +508,8 @@ pub fn extract_archive_sync(
             ensure_within_root(&extract_dir, &target)?;
             let mut gz = GzDecoder::new(BufReader::new(f));
             let mut out = File::create(&target).map_err(|e| e.to_string())?;
-            copy_cancellable(&mut gz, &mut out, cancelled)?;
+            let mut budget = ExtractBudget::new(compressed_bytes);
+            copy_cancellable_bounded(&mut gz, &mut out, cancelled, &mut budget)?;
             Ok(1)
         })
     } else {

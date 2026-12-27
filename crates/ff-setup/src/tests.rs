@@ -39,8 +39,8 @@ use crate::package_trust::{
     PACKAGE_MANIFEST_FILE_NAME, PACKAGE_MANIFEST_SCHEMA_V2, PACKAGE_MANIFEST_SIGNATURE_FILE_NAME,
     PackageManifest, PackageManifestEntry, PackageReleaseIdentity, approved_package_signers,
     compare_product_versions, compute_sha256_file_at_path, copy_trusted_package_file,
-    has_exact_package_directory_inventory, has_exact_package_file_set, open_trusted_package_file,
-    package_component_role_for_file_name, package_file_metadata_matches,
+    has_exact_package_directory_inventory, has_exact_package_file_set, is_within_directory,
+    open_trusted_package_file, package_component_role_for_file_name, package_file_metadata_matches,
     promote_verified_package_file, read_authenticated_package_manifest, read_package_manifest,
     serialize_package_manifest, validate_trusted_package_set, verify_package_file_at_path,
 };
@@ -663,4 +663,15 @@ fn package_trust_roles_versions_manifest_antimix_and_promote() {
         &pkg_root,
         &["FastFilesEngine.exe"]
     ));
+
+    // UTF-8 multi-byte boundary safety in `is_within_directory`.
+    assert!(!is_within_directory(
+        r"\\?\C:\tmp\ab",
+        r"\\?\C:\tmp\a中\FastFiles.package.manifest"
+    ));
+    assert!(is_within_directory(
+        r"\\?\C:\tmp\a中",
+        r"\\?\C:\tmp\a中\FastFiles.package.manifest"
+    ));
+    assert!(!is_within_directory("", r"\FastFiles.package.manifest"));
 }

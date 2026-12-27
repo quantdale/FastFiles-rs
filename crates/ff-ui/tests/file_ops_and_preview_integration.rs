@@ -426,6 +426,163 @@ fn sta_file_operations_create_copy_move_rename_delete_undo_and_pre_hook() {
     ops.stop();
 }
 
+#[test]
+fn sta_file_operations_undo_sets_can_redo_and_execute_redo_restores_rename_move_and_swap() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src_dir = dir.path().join("src");
+    let dst_dir = dir.path().join("dst");
+    fs::create_dir_all(&src_dir).expect("mkdir src");
+    fs::create_dir_all(&dst_dir).expect("mkdir dst");
+
+    let alpha = src_dir.join("alpha.txt");
+    let renamed = src_dir.join("renamed.txt");
+    let moved = dst_dir.join("renamed.txt");
+    fs::write(&alpha, b"redo-payload").expect("write alpha");
+
+    let host = TestHostWindow::new(ConflictChoice::Cancel);
+    let ops = FileOperations::new();
+    assert!(ops.start(host.bridge_hwnd()));
+
+    // 1. Rename -> Undo -> can_redo() == true -> Redo restores `renamed.txt`.
+    ops.enqueue(BridgeFileOpRequest {
+        kind: BridgeFileOpKind::Rename,
+        sources: vec![alpha.to_string_lossy().into_owned()],
+        destination: String::new(),
+        new_name: "renamed.txt".to_owned(),
+        recycle: false,
+        record_history: true,
+        clears_cut_clipboard: false,
+        cut_clipboard_sequence: 0,
+        undo_token: 0,
+        batch_rename_pairs: Vec::new(),
+    });
+    let ev_ren = host.wait_for_file_op_terminal(&ops, Duration::from_secs(10));
+    assert!(
+        ev_ren.bridge.failures.is_empty(),
+        "{:?}",
+        ev_ren.bridge.failures
+    );
+    assert!(renamed.is_file());
+    assert!(ops.can_undo());
+    assert!(!ops.can_redo());
+
+    assert!(ops.execute_undo());
+    let ev_undo_ren = host.wait_for_file_op_terminal(&ops, Duration::from_secs(10));
+    assert!(
+        ev_undo_ren.bridge.failures.is_empty(),
+        "{:?}",
+        ev_undo_ren.bridge.failures
+    );
+    assert!(alpha.is_file());
+    assert!(!renamed.exists());
+    assert!(!ops.can_undo());
+    assert!(ops.can_redo());
+
+    assert!(ops.execute_redo());
+    let ev_redo_ren = host.wait_for_file_op_terminal(&ops, Duration::from_secs(10));
+    assert!(
+        ev_redo_ren.bridge.failures.is_empty(),
+        "{:?}",
+        ev_redo_ren.bridge.failures
+    );
+    assert!(renamed.is_file());
+    assert!(!alpha.exists());
+    assert_eq!(fs::read(&renamed).expect("read redone"), b"redo-payload");
+    assert!(ops.can_undo());
+    assert!(!ops.can_redo());
+
+    // 2. Move -> Undo -> can_redo() == true -> Redo restores `dst/renamed.txt`.
+    ops.enqueue(BridgeFileOpRequest {
+        kind: BridgeFileOpKind::Move,
+        sources: vec![renamed.to_string_lossy().into_owned()],
+        destination: dst_dir.to_string_lossy().into_owned(),
+        new_name: String::new(),
+        recycle: false,
+        record_history: true,
+        clears_cut_clipboard: false,
+        cut_clipboard_sequence: 0,
+        undo_token: 0,
+        batch_rename_pairs: Vec::new(),
+    });
+    let ev_move = host.wait_for_file_op_terminal(&ops, Duration::from_secs(10));
+    assert!(
+        ev_move.bridge.failures.is_empty(),
+        "{:?}",
+        ev_move.bridge.failures
+    );
+    assert!(moved.is_file());
+    assert!(!renamed.exists());
+
+    assert!(ops.execute_undo());
+    let ev_undo_move = host.wait_for_file_op_terminal(&ops, Duration::from_secs(10));
+    assert!(
+        ev_undo_move.bridge.failures.is_empty(),
+        "{:?}",
+        ev_undo_move.bridge.failures
+    );
+    assert!(renamed.is_file());
+    assert!(!moved.exists());
+    assert!(ops.can_redo());
+
+    assert!(ops.execute_redo());
+    let ev_redo_move = host.wait_for_file_op_terminal(&ops, Duration::from_secs(10));
+    assert!(
+        ev_redo_move.bridge.failures.is_empty(),
+        "{:?}",
+        ev_redo_move.bridge.failures
+    );
+    assert!(moved.is_file());
+    assert!(!renamed.exists());
+    assert_eq!(fs::read(&moved).expect("read redone move"), b"redo-payload");
+    assert!(!ops.can_redo());
+
+    // 3. BatchRename swap -> Undo -> Redo.
+    let p1 = src_dir.join("one.txt");
+    let p2 = src_dir.join("two.txt");
+    fs::write(&p1, b"ONE").expect("write p1");
+    fs::write(&p2, b"TWO").expect("write p2");
+    ops.enqueue_batch_rename(
+        vec![
+            (p1.to_string_lossy().into_owned(), "two.txt".to_owned()),
+            (p2.to_string_lossy().into_owned(), "one.txt".to_owned()),
+        ],
+        true,
+        0,
+    );
+    let ev_swap = host.wait_for_file_op_terminal(&ops, Duration::from_secs(10));
+    assert!(
+        ev_swap.bridge.failures.is_empty(),
+        "{:?}",
+        ev_swap.bridge.failures
+    );
+    assert_eq!(fs::read(&p1).expect("p1 swapped"), b"TWO");
+    assert_eq!(fs::read(&p2).expect("p2 swapped"), b"ONE");
+
+    assert!(ops.execute_undo());
+    let ev_undo_swap = host.wait_for_file_op_terminal(&ops, Duration::from_secs(10));
+    assert!(
+        ev_undo_swap.bridge.failures.is_empty(),
+        "{:?}",
+        ev_undo_swap.bridge.failures
+    );
+    assert_eq!(fs::read(&p1).expect("p1 undone"), b"ONE");
+    assert_eq!(fs::read(&p2).expect("p2 undone"), b"TWO");
+    assert!(ops.can_redo());
+
+    assert!(ops.execute_redo());
+    let ev_redo_swap = host.wait_for_file_op_terminal(&ops, Duration::from_secs(10));
+    assert!(
+        ev_redo_swap.bridge.failures.is_empty(),
+        "{:?}",
+        ev_redo_swap.bridge.failures
+    );
+    assert_eq!(fs::read(&p1).expect("p1 redone"), b"TWO");
+    assert_eq!(fs::read(&p2).expect("p2 redone"), b"ONE");
+    assert!(!ops.can_redo());
+
+    ops.stop();
+}
+
 #[implement(IStream)]
 struct FailingComStream;
 

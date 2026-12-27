@@ -8,6 +8,7 @@ use std::thread::JoinHandle;
 
 use ff_protocol::windows_path::windows_path_equal;
 use ff_ui_core::explorer_types::ExplorerFileItem;
+use ff_ui_core::seams::uia_identity::uia_hash_str;
 use ff_ui_core::ui_theme::{ColorF, RectF, UiTheme};
 use ff_ui_win32::d2d_renderer::{D2DRenderer, TextStyle};
 use ff_ui_win32::drive_info::{
@@ -16,6 +17,7 @@ use ff_ui_win32::drive_info::{
 };
 use ff_ui_win32::extended_path::extended_length_path_wide;
 use ff_ui_win32::ui_style::{draw_rounded_rect, fill_rounded_rect, to_d2d_color, to_d2d_rect};
+use ff_ui_win32::uia_bridge::UiaNodeMutationKind;
 use ff_ui_win32::util::from_wide_null;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -39,9 +41,9 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use windows_core::{Interface, PCWSTR};
 
 use super::helpers::{
-    UIA_CONTROL_LIST_ITEM, UIA_CONTROL_PANE, UIA_CONTROL_TOOLBAR, UiaSurfaceNodeDesc,
-    default_system_drive_root, describe_type_label, extract_extension_lower, file_name_of,
-    format_filetime, format_size, get_known_folder_path_safe, join_path, offset_rect,
+    UIA_CONTROL_BUTTON, UIA_CONTROL_LIST_ITEM, UIA_CONTROL_PANE, UIA_CONTROL_TOOLBAR,
+    UiaSurfaceNodeDesc, default_system_drive_root, describe_type_label, extract_extension_lower,
+    file_name_of, format_filetime, format_size, get_known_folder_path_safe, join_path, offset_rect,
     parent_directory_of, resolve_effective_theme,
 };
 use super::icon_cache::{IconCache, K_FOLDER_ICON_KEY, icon_key_for_extension};
@@ -1475,6 +1477,34 @@ impl HomeView {
 
         let ox = self.bounds.left;
         let oy = self.bounds.top - self.scrollbar.offset();
+        for (hkey, title, rect, expanded) in [
+            (
+                "home.header.quick_access",
+                "Quick access",
+                self.header_quick_access_rect,
+                self.quick_access_expanded,
+            ),
+            (
+                "home.header.favorites",
+                "Favorites",
+                self.header_favorites_rect,
+                self.favorites_expanded,
+            ),
+            (
+                "home.header.recent",
+                "Recent",
+                self.header_recent_rect,
+                self.recent_expanded,
+            ),
+        ] {
+            let mut hnode =
+                UiaSurfaceNodeDesc::new(hkey, title, UIA_CONTROL_BUTTON, offset_rect(rect, ox, oy));
+            hnode.parent_key = "view.home".to_owned();
+            hnode.has_expand_collapse = true;
+            hnode.expanded = expanded;
+            out.push(hnode);
+        }
+
         for entry in &self.layout_entries {
             let sr = offset_rect(entry.rect, ox, oy);
             if sr.bottom < self.bounds.top || sr.top > self.bounds.bottom {
@@ -1509,6 +1539,89 @@ impl HomeView {
             node.selected = selected;
             out.push(node);
         }
+    }
+
+    pub fn handle_uia_action(&mut self, scope_hash: u64, kind: UiaNodeMutationKind) -> bool {
+        if scope_hash == uia_hash_str("home.header.quick_access") {
+            let next = match kind {
+                UiaNodeMutationKind::Expand => true,
+                UiaNodeMutationKind::Collapse => false,
+                UiaNodeMutationKind::Invoke | UiaNodeMutationKind::Select => {
+                    !self.quick_access_expanded
+                }
+                _ => return false,
+            };
+            if self.quick_access_expanded != next {
+                self.quick_access_expanded = next;
+                self.layout_dirty = true;
+            }
+            return true;
+        }
+        if scope_hash == uia_hash_str("home.header.favorites") {
+            let next = match kind {
+                UiaNodeMutationKind::Expand => true,
+                UiaNodeMutationKind::Collapse => false,
+                UiaNodeMutationKind::Invoke | UiaNodeMutationKind::Select => {
+                    !self.favorites_expanded
+                }
+                _ => return false,
+            };
+            if self.favorites_expanded != next {
+                self.favorites_expanded = next;
+                self.layout_dirty = true;
+            }
+            return true;
+        }
+        if scope_hash == uia_hash_str("home.header.recent") {
+            let next = match kind {
+                UiaNodeMutationKind::Expand => true,
+                UiaNodeMutationKind::Collapse => false,
+                UiaNodeMutationKind::Invoke | UiaNodeMutationKind::Select => !self.recent_expanded,
+                _ => return false,
+            };
+            if self.recent_expanded != next {
+                self.recent_expanded = next;
+                self.layout_dirty = true;
+            }
+            return true;
+        }
+        for entry in &self.layout_entries.clone() {
+            let key = format!("home.{:?}.{}", entry.kind, entry.index);
+            if uia_hash_str(&key) == scope_hash {
+                match kind {
+                    UiaNodeMutationKind::Invoke => {
+                        self.select_item(entry.kind, entry.index, true);
+                        self.activate_item(entry.kind, entry.index);
+                        return true;
+                    }
+                    UiaNodeMutationKind::Select
+                    | UiaNodeMutationKind::AddToSelection
+                    | UiaNodeMutationKind::SetFocus
+                    | UiaNodeMutationKind::ScrollIntoView => {
+                        self.select_item(entry.kind, entry.index, true);
+                        return true;
+                    }
+                    UiaNodeMutationKind::RemoveFromSelection => {
+                        self.clear_selection();
+                        return true;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        false
+    }
+
+    pub fn invoke_uia_item(&mut self, section_kind: i32, index_in_section: i32) -> bool {
+        let hit_kind = match section_kind {
+            0 => HomeHitKind::QuickAccessCard,
+            1 => HomeHitKind::FavoriteRow,
+            2 => HomeHitKind::RecentRow,
+            _ => return false,
+        };
+        self.select_item(hit_kind, index_in_section, true);
+        self.activate_item(hit_kind, index_in_section);
+        true
     }
 }
 
@@ -2491,6 +2604,60 @@ impl ThisPcView {
                 out.push(node);
             }
         }
+    }
+
+    pub fn handle_uia_action(&mut self, scope_hash: u64, kind: UiaNodeMutationKind) -> bool {
+        for dl in &self.drive_layouts.clone() {
+            let key = format!("thispc.drive.{}", dl.drive_index);
+            if uia_hash_str(&key) == scope_hash {
+                let idx = dl.drive_index as i32;
+                match kind {
+                    UiaNodeMutationKind::Invoke => {
+                        self.select_item(ThisPcHitKind::DriveCard, idx, true);
+                        if let Some(d) = self.drives.get(dl.drive_index)
+                            && let Some(ref cb) = self.callbacks.on_open_path
+                        {
+                            cb(&d.root_path);
+                        }
+                        return true;
+                    }
+                    UiaNodeMutationKind::Select
+                    | UiaNodeMutationKind::AddToSelection
+                    | UiaNodeMutationKind::SetFocus
+                    | UiaNodeMutationKind::ScrollIntoView => {
+                        self.select_item(ThisPcHitKind::DriveCard, idx, true);
+                        return true;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        for fl in &self.folder_layouts.clone() {
+            let key = format!("thispc.folder.{}", fl.folder_index);
+            if uia_hash_str(&key) == scope_hash {
+                let idx = fl.folder_index as i32;
+                match kind {
+                    UiaNodeMutationKind::Invoke => {
+                        self.select_item(ThisPcHitKind::FolderCard, idx, true);
+                        if let Some(f) = self.folders.get(fl.folder_index)
+                            && let Some(ref cb) = self.callbacks.on_open_path
+                        {
+                            cb(&f.path);
+                        }
+                        return true;
+                    }
+                    UiaNodeMutationKind::Select
+                    | UiaNodeMutationKind::AddToSelection
+                    | UiaNodeMutationKind::SetFocus
+                    | UiaNodeMutationKind::ScrollIntoView => {
+                        self.select_item(ThisPcHitKind::FolderCard, idx, true);
+                        return true;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        false
     }
 }
 
@@ -3495,6 +3662,34 @@ impl GalleryView {
             node.selected = selected;
             out.push(node);
         }
+    }
+
+    pub fn handle_uia_action(&mut self, scope_hash: u64, kind: UiaNodeMutationKind) -> bool {
+        for idx in 0..self.items.len() {
+            let key = format!("gallery.item.{idx}");
+            if uia_hash_str(&key) == scope_hash {
+                match kind {
+                    UiaNodeMutationKind::Invoke => {
+                        self.select_tile(idx as i32, true);
+                        if let Some(it) = self.items.get(idx)
+                            && let Some(ref cb) = self.callbacks.on_open_file
+                        {
+                            cb(&it.full_path);
+                        }
+                        return true;
+                    }
+                    UiaNodeMutationKind::Select
+                    | UiaNodeMutationKind::AddToSelection
+                    | UiaNodeMutationKind::SetFocus
+                    | UiaNodeMutationKind::ScrollIntoView => {
+                        self.select_tile(idx as i32, true);
+                        return true;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        false
     }
 }
 

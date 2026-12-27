@@ -197,6 +197,11 @@ impl DirPool {
     }
 }
 
+struct CoordState {
+    done: bool,
+    work_generation: u64,
+}
+
 struct Session {
     root_path: String,
     options: ScanOptions,
@@ -207,7 +212,7 @@ struct Session {
     folders_scanned: AtomicU64,
     bytes_scanned: AtomicU64,
     outstanding_tasks: AtomicI64,
-    coord_mutex: Mutex<bool>, // true when done
+    coord_mutex: Mutex<CoordState>,
     work_cv: Condvar,
     progress_cv: Condvar,
     stealers: Mutex<Vec<Stealer<WorkItem>>>,
@@ -223,7 +228,8 @@ impl Session {
     }
 
     fn mark_done(&self) {
-        *self.coord_mutex.lock() = true;
+        let mut cs = self.coord_mutex.lock();
+        cs.done = true;
         self.wake_all();
     }
 
@@ -733,6 +739,8 @@ fn publish_directory(
         for w in child_work {
             local_worker.push(w);
         }
+        let mut cs = session.coord_mutex.lock();
+        cs.work_generation = cs.work_generation.wrapping_add(1);
         session.work_cv.notify_all();
     }
 }
@@ -771,6 +779,7 @@ fn worker_loop(session: Arc<Session>, worker_idx: usize, local_worker: Worker<Wo
         if session.cancelled.load(Ordering::Relaxed) {
             break;
         }
+        let gen_before_pop = session.coord_mutex.lock().work_generation;
         if let Some(item) = try_pop_work(&session, worker_idx, &local_worker) {
             scan_single_directory(&session, &local_worker, item, &mut aligned_buf);
             if session.outstanding_tasks.fetch_sub(1, Ordering::AcqRel) == 1 {
@@ -779,16 +788,18 @@ fn worker_loop(session: Arc<Session>, worker_idx: usize, local_worker: Worker<Wo
             continue;
         }
 
-        let mut done_guard = session.coord_mutex.lock();
-        if *done_guard || session.cancelled.load(Ordering::Relaxed) {
+        let mut cs = session.coord_mutex.lock();
+        if cs.done || session.cancelled.load(Ordering::Relaxed) {
             break;
         }
         if session.outstanding_tasks.load(Ordering::Acquire) <= 0 {
-            *done_guard = true;
+            cs.done = true;
             session.wake_all();
             break;
         }
-        session.work_cv.wait(&mut done_guard);
+        if cs.work_generation == gen_before_pop {
+            session.work_cv.wait(&mut cs);
+        }
     }
 }
 
@@ -848,7 +859,10 @@ impl ParallelStorageScanner {
             folders_scanned: AtomicU64::new(0),
             bytes_scanned: AtomicU64::new(0),
             outstanding_tasks: AtomicI64::new(1),
-            coord_mutex: Mutex::new(false),
+            coord_mutex: Mutex::new(CoordState {
+                done: false,
+                work_generation: 0,
+            }),
             work_cv: Condvar::new(),
             progress_cv: Condvar::new(),
             stealers: Mutex::new(Vec::with_capacity(worker_count as usize)),
@@ -901,13 +915,11 @@ impl ParallelStorageScanner {
             loop {
                 let wait_dur = Duration::from_millis(25);
                 {
-                    let mut done_guard = coord_session.coord_mutex.lock();
-                    if !*done_guard && !coord_session.cancelled.load(Ordering::Relaxed) {
-                        coord_session
-                            .progress_cv
-                            .wait_for(&mut done_guard, wait_dur);
+                    let mut cs = coord_session.coord_mutex.lock();
+                    if !cs.done && !coord_session.cancelled.load(Ordering::Relaxed) {
+                        coord_session.progress_cv.wait_for(&mut cs, wait_dur);
                     }
-                    if *done_guard || coord_session.cancelled.load(Ordering::Relaxed) {
+                    if cs.done || coord_session.cancelled.load(Ordering::Relaxed) {
                         break;
                     }
                 }

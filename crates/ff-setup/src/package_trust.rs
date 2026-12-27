@@ -637,16 +637,18 @@ fn get_final_directory_path(path: &Path) -> Option<String> {
     get_final_path(dir.as_raw())
 }
 
-fn is_within_directory(directory: &str, path: &str) -> bool {
-    if ordinal_eq_ignore_case(directory, path) || path.len() <= directory.len() {
+pub(crate) fn is_within_directory(directory: &str, path: &str) -> bool {
+    if directory.is_empty() {
+        return false;
+    }
+    let Some(&sep) = path.as_bytes().get(directory.len()) else {
+        return false;
+    };
+    if sep != b'\\' && sep != b'/' {
         return false;
     }
     let prefix = &path[..directory.len()];
-    if !ordinal_eq_ignore_case(directory, prefix) {
-        return false;
-    }
-    let sep = path.as_bytes()[directory.len()];
-    sep == b'\\' || sep == b'/'
+    ordinal_eq_ignore_case(directory, prefix)
 }
 
 fn hash_handle(handle: HANDLE) -> Option<Sha256Digest> {

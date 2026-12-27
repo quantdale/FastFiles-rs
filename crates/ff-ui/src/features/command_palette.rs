@@ -5,6 +5,7 @@
 
 use std::ffi::c_void;
 
+use ff_protocol::settings::shortcut_settings_path;
 use ff_ui_core::commands::{
     CommandContext, CommandRegistry, SelectionKind, ShortcutMap, command_display_glyph,
     noop_handler, register_baseline_commands, search_commands,
@@ -49,13 +50,25 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows_core::PCWSTR;
 
 const K_EM_SETSEL: u32 = 0x00B1;
+const K_WM_GETDLGCODE: u32 = 0x0087;
+const K_DLGC_WANTALLKEYS: isize = 0x0004;
 
 use crate::shell_bridge::{BridgeCommandContext, BridgeHwnd, CommandPaletteHost};
 
 const K_EDIT_ID: usize = 2001;
 const K_LIST_ID: usize = 2002;
 const K_LIST_SUBCLASS_ID: usize = 0x4643_5031; // 'FCP1'
+const K_EDIT_SUBCLASS_ID: usize = 0x4643_5032; // 'FCP2'
 const WA_INACTIVE_VAL: usize = 0;
+
+fn load_shortcuts_from_disk(registry: &CommandRegistry, shortcuts: &mut ShortcutMap) {
+    shortcuts.reset_defaults(registry);
+    if let Some(path) = shortcut_settings_path()
+        && let Ok(json) = std::fs::read_to_string(&path)
+    {
+        let _ = shortcuts.load_json_str(&json, registry, |_| {});
+    }
+}
 
 pub type CommandExecuteCallback = Box<dyn Fn(&str) + Send + Sync>;
 
@@ -91,7 +104,36 @@ struct PaletteInner {
     badge_font: Option<OwnedHfont>,
     ctl_edit_brush: Option<OwnedHbrush>,
     ctl_list_brush: Option<OwnedHbrush>,
+    edit_subclass: Option<SubclassGuard<HWND>>,
     list_subclass: Option<SubclassGuard<ListRedirectState>>,
+}
+
+fn edit_subclass_proc(
+    _hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    frame_hwnd: &mut HWND,
+) -> Option<LRESULT> {
+    if msg == K_WM_GETDLGCODE {
+        return Some(LRESULT(K_DLGC_WANTALLKEYS));
+    }
+    if msg == WM_KEYDOWN {
+        let vk = wparam.0 as u16;
+        if vk == VK_UP.0 || vk == VK_DOWN.0 || vk == VK_RETURN.0 || vk == VK_ESCAPE.0 {
+            if !frame_hwnd.0.is_null() {
+                // SAFETY: Forwarding navigation, Execute, and Escape keys directly from `EDIT` to palette frame.
+                unsafe {
+                    let _ = SendMessageW(*frame_hwnd, WM_KEYDOWN, Some(wparam), Some(lparam));
+                }
+            }
+            return Some(LRESULT(0));
+        }
+    } else if msg == WM_CHAR && (wparam.0 == 0x0D || wparam.0 == 0x1B) {
+        // Swallow Return/Escape WM_CHAR to prevent Win32 single-line EDIT beep.
+        return Some(LRESULT(0));
+    }
+    None
 }
 
 struct ListRedirectState {
@@ -146,7 +188,7 @@ impl CommandPalette {
         let mut registry = CommandRegistry::new();
         let _ = register_baseline_commands(&mut registry, &|_| noop_handler());
         let mut shortcuts = ShortcutMap::new();
-        shortcuts.reset_defaults(&registry);
+        load_shortcuts_from_disk(&registry, &mut shortcuts);
 
         let mut palette = Self {
             inner: Box::new(PaletteInner {
@@ -170,6 +212,7 @@ impl CommandPalette {
                 badge_font: None,
                 ctl_edit_brush: None,
                 ctl_list_brush: None,
+                edit_subclass: None,
                 list_subclass: None,
             }),
         };
@@ -202,6 +245,7 @@ impl CommandPalette {
 
 impl Drop for CommandPalette {
     fn drop(&mut self) {
+        self.inner.edit_subclass = None;
         self.inner.list_subclass = None;
         if !self.inner.frame.0.is_null() {
             let frame = self.inner.frame;
@@ -897,6 +941,15 @@ unsafe extern "system" fn palette_frame_wnd_proc(
                 )
                 .unwrap_or_default();
 
+                if !inner.edit.0.is_null() {
+                    inner.edit_subclass = SubclassGuard::attach(
+                        inner.edit,
+                        K_EDIT_SUBCLASS_ID,
+                        hwnd,
+                        edit_subclass_proc,
+                    );
+                }
+
                 if !inner.list.0.is_null() {
                     inner.list_subclass = SubclassGuard::attach(
                         inner.list,
@@ -1047,6 +1100,7 @@ unsafe extern "system" fn palette_frame_wnd_proc(
                 LRESULT(0)
             }
             WM_DESTROY => {
+                inner.edit_subclass = None;
                 inner.list_subclass = None;
                 inner.visible = false;
                 LRESULT(0)
@@ -1058,8 +1112,17 @@ unsafe extern "system" fn palette_frame_wnd_proc(
 
 impl CommandPaletteHost for CommandPalette {
     fn show(&mut self, context: BridgeCommandContext) {
+        load_shortcuts_from_disk(&self.inner.registry, &mut self.inner.shortcuts);
         if self.inner.frame.0.is_null() && !self.inner.owner.0.is_null() {
             self.inner.create_frame();
+        }
+        if !self.inner.edit.0.is_null() && self.inner.edit_subclass.is_none() {
+            self.inner.edit_subclass = SubclassGuard::attach(
+                self.inner.edit,
+                K_EDIT_SUBCLASS_ID,
+                self.inner.frame,
+                edit_subclass_proc,
+            );
         }
         self.inner.context = to_core_context(&context);
         self.inner.inline_status.clear();

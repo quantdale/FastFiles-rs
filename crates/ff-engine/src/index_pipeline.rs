@@ -223,6 +223,7 @@ struct PipelineState {
 struct PipelineCounters {
     query_visible_epoch: AtomicU64,
     dependency_set_epoch: AtomicU64,
+    durable_configuration_set_epoch: AtomicU64,
     lifecycle_epoch: AtomicU64,
     maintenance_abort_generation: AtomicU64,
     shutdown_requested: AtomicBool,
@@ -250,6 +251,7 @@ impl Default for PipelineCounters {
         Self {
             query_visible_epoch: AtomicU64::new(1),
             dependency_set_epoch: AtomicU64::new(1),
+            durable_configuration_set_epoch: AtomicU64::new(1),
             lifecycle_epoch: AtomicU64::new(1),
             maintenance_abort_generation: AtomicU64::new(0),
             shutdown_requested: AtomicBool::new(false),
@@ -277,7 +279,7 @@ impl Default for PipelineCounters {
 /// Authoritative engine index pipeline owning `Store` (SQLite WAL) and `Projection` (RAM).
 pub struct IndexPipeline {
     state: Mutex<PipelineState>,
-    counters: PipelineCounters,
+    counters: Arc<PipelineCounters>,
 }
 
 impl Default for IndexPipeline {
@@ -307,7 +309,7 @@ impl IndexPipeline {
                 projection_memory_warning_issued: false,
                 reconciliation_seen: HashMap::new(),
             }),
-            counters: PipelineCounters::default(),
+            counters: Arc::new(PipelineCounters::default()),
         }
     }
 
@@ -327,10 +329,12 @@ impl IndexPipeline {
         if !res.opened {
             return false;
         }
+        s.projection = Projection::new();
         s.volume_data_epochs.clear();
         s.volume_configuration_epochs.clear();
         s.cached_volume_prefixes.clear();
         s.cached_volume_root_frns.clear();
+        let existing_volumes = s.store.get_all_volumes_without_entry_counts();
         advance_query_visible_epoch_locked(
             &mut s,
             &self.counters,
@@ -338,6 +342,16 @@ impl IndexPipeline {
             QueryMutationReason::Lifecycle,
             true,
         );
+        for meta in existing_volumes {
+            s.projection.mark_volume_cold(meta.row_id);
+            advance_query_visible_epoch_locked(
+                &mut s,
+                &self.counters,
+                meta.row_id,
+                QueryMutationReason::VolumeConfiguration,
+                false,
+            );
+        }
         true
     }
 
@@ -504,13 +518,18 @@ impl IndexPipeline {
             .unwrap_or(0);
         let maint_epoch = self.counters.lifecycle_epoch.load(Ordering::Acquire);
 
-        let abort_flag = Arc::new(AtomicBool::new(false));
         let make_abort_pred = || {
-            let shutdown = &self.counters.shutdown_requested;
-            let _ = shutdown;
-            let flag = Arc::clone(&abort_flag);
+            let counters = Arc::clone(&self.counters);
             let ext = should_abort.clone();
-            move || -> bool { flag.load(Ordering::Acquire) || ext.as_ref().is_some_and(|f| f()) }
+            move || -> bool {
+                counters.shutdown_requested.load(Ordering::Acquire)
+                    || counters.lifecycle_epoch.load(Ordering::Acquire) != maint_epoch
+                    || counters
+                        .maintenance_abort_generation
+                        .load(Ordering::Acquire)
+                        != start_activity_gen
+                    || ext.as_ref().is_some_and(|f| f())
+            }
         };
 
         if is_in_memory {
@@ -556,18 +575,14 @@ impl IndexPipeline {
         let _lease = MaintLease(&self.counters.active_maintenance_ops);
 
         let check_aborted = || {
-            let aborted = self.counters.shutdown_requested.load(Ordering::Acquire)
+            self.counters.shutdown_requested.load(Ordering::Acquire)
                 || self.counters.lifecycle_epoch.load(Ordering::Acquire) != maint_epoch
                 || self
                     .counters
                     .maintenance_abort_generation
                     .load(Ordering::Acquire)
                     != start_activity_gen
-                || should_abort.as_ref().is_some_and(|f| f());
-            if aborted {
-                abort_flag.store(true, Ordering::Release);
-            }
-            aborted
+                || should_abort.as_ref().is_some_and(|f| f())
         };
 
         let (analyzed_ok, vacuumed_ok) = parking_lot::MutexGuard::unlocked(&mut s, || {
@@ -659,6 +674,8 @@ impl IndexPipeline {
                 }
                 if rebuild_ok {
                     rebuilt_ids.push(meta.row_id);
+                } else {
+                    s.projection.mark_volume_cold(meta.row_id);
                 }
             }
             maybe_report_projection_memory_pressure_locked(&mut s);
@@ -1639,6 +1656,156 @@ impl IndexPipeline {
     }
 
     #[must_use]
+    pub fn export_single_directory_snapshot(
+        &self,
+        id: VolumeRowId,
+        root_path_prefix: &[u16],
+        scope_path: &[u16],
+    ) -> Option<SnapshotDirectory> {
+        let mut s = self.state.lock();
+        if !s.store.is_open() {
+            return None;
+        }
+        if !s.projection.needs_reload(id) {
+            let root_match = find_subtree_root_locked(&mut s, id, root_path_prefix, scope_path)?;
+            let dir_entry = s.projection.find(id, root_match.frn)?.clone();
+            if (dir_entry.attributes & K_FILE_ATTRIBUTE_DIRECTORY) == 0 {
+                return None;
+            }
+            let mut entries = Vec::new();
+            for &child_index in s.projection.child_indices(id, dir_entry.frn) {
+                let child = s.projection.entry_at(child_index);
+                entries.push(SnapshotDirectoryEntry {
+                    name: s.projection.names().get(child.name_id).to_vec(),
+                    is_directory: (child.attributes & K_FILE_ATTRIBUTE_DIRECTORY) != 0,
+                    size_bytes: child.size_bytes,
+                    allocated_size_bytes: child.allocated_size_bytes,
+                    allocated_size_known: child.allocated_size_known,
+                    attributes: child.attributes,
+                    creation_time: child.creation_time,
+                    last_modified_time: child.last_modified_time,
+                    volume_row_id: child.volume_row_id.0,
+                    file_id_low: child.frn.low,
+                    file_id_high: child.frn.high,
+                    parent_id_low: child.parent_frn.low,
+                    parent_id_high: child.parent_frn.high,
+                });
+            }
+            return Some(SnapshotDirectory {
+                status: DirectoryEnumerationStatus::Success,
+                entries,
+                volume_row_id: dir_entry.volume_row_id.0,
+                directory_id_low: dir_entry.frn.low,
+                directory_id_high: dir_entry.frn.high,
+                parent_id_low: dir_entry.parent_frn.low,
+                parent_id_high: dir_entry.parent_frn.high,
+            });
+        }
+
+        // Cold volume fallback: walk scope_path segments via independent WAL StoreReadSession.
+        let snap_epoch = self.counters.lifecycle_epoch.load(Ordering::Acquire);
+        let opts = make_read_session_options(&s, None);
+        let mut reader = s.store.open_read_session_with_options(opts)?;
+        let _lease = CounterLease::new(
+            &self.counters.active_durable_readers,
+            &self.counters.peak_durable_readers,
+        );
+        drop(s);
+
+        if self.counters.lifecycle_epoch.load(Ordering::Acquire) != snap_epoch {
+            return None;
+        }
+        let mut normalized: Vec<u16> = scope_path
+            .iter()
+            .map(|&ch| if ch == b'/' as u16 { b'\\' as u16 } else { ch })
+            .collect();
+        if normalized.starts_with(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16]) {
+            normalized.drain(0..4);
+        }
+        while normalized.len() > 2 && normalized.last() == Some(&(b'\\' as u16)) {
+            normalized.pop();
+        }
+        if normalized.len() < 2
+            || normalized[1] != b':' as u16
+            || root_path_prefix.len() < 2
+            || crate::win32_util::uppercase_ascii_u16(normalized[0])
+                != crate::win32_util::uppercase_ascii_u16(root_path_prefix[0])
+        {
+            return None;
+        }
+
+        let mut current_dir: Option<(FileId, FileId)> = None;
+        let _ = reader.for_each_root_directory(id, |root| {
+            current_dir = Some((root.id, root.parent_id));
+            false
+        });
+        let (mut cur_frn, mut cur_parent_frn) = current_dir?;
+
+        let tail = if normalized.len() > 2 {
+            let mut slice = &normalized[2..];
+            while slice.first() == Some(&(b'\\' as u16)) {
+                slice = &slice[1..];
+            }
+            slice
+        } else {
+            &[]
+        };
+
+        for seg in tail.split(|&ch| ch == b'\\' as u16) {
+            if seg.is_empty() {
+                continue;
+            }
+            let mut next_match: Option<(FileId, FileId)> = None;
+            let _ = reader.for_each_direct_child_until(id, cur_frn, |child| {
+                if child.id != cur_frn
+                    && (child.attributes & K_FILE_ATTRIBUTE_DIRECTORY) != 0
+                    && compare_ordinal_u16(&child.name, seg) == std::cmp::Ordering::Equal
+                {
+                    next_match = Some((child.id, child.parent_id));
+                    return false;
+                }
+                true
+            });
+            let (nf, np) = next_match?;
+            cur_frn = nf;
+            cur_parent_frn = np;
+        }
+
+        let mut entries = Vec::new();
+        if !reader.for_each_direct_child_until(id, cur_frn, |child| {
+            if child.id != cur_frn {
+                entries.push(SnapshotDirectoryEntry {
+                    name: child.name.clone(),
+                    is_directory: (child.attributes & K_FILE_ATTRIBUTE_DIRECTORY) != 0,
+                    size_bytes: child.size_bytes,
+                    allocated_size_bytes: child.allocated_size_bytes,
+                    allocated_size_known: child.allocated_size_known,
+                    attributes: child.attributes,
+                    creation_time: child.creation_time,
+                    last_modified_time: child.last_modified_time,
+                    volume_row_id: id.0,
+                    file_id_low: child.id.low,
+                    file_id_high: child.id.high,
+                    parent_id_low: child.parent_id.low,
+                    parent_id_high: child.parent_id.high,
+                });
+            }
+            true
+        }) {
+            return None;
+        }
+        Some(SnapshotDirectory {
+            status: DirectoryEnumerationStatus::Success,
+            entries,
+            volume_row_id: id.0,
+            directory_id_low: cur_frn.low,
+            directory_id_high: cur_frn.high,
+            parent_id_low: cur_parent_frn.low,
+            parent_id_high: cur_parent_frn.high,
+        })
+    }
+
+    #[must_use]
     pub fn export_storage_snapshot(&self, scope_path: &[u16]) -> Option<StorageSnapshotPayload> {
         if scope_path.is_empty() {
             return None;
@@ -2135,6 +2302,7 @@ impl IndexPipeline {
         struct SearchContext {
             query_visible_epoch: u64,
             dependency_set_epoch: u64,
+            durable_configuration_set_epoch: u64,
             all_volumes: bool,
             rule_filter_active: bool,
             prefixes: HashMap<VolumeRowId, Vec<u16>>,
@@ -2256,6 +2424,10 @@ impl IndexPipeline {
 
             let query_visible_epoch = self.counters.query_visible_epoch.load(Ordering::Acquire);
             let dependency_set_epoch = self.counters.dependency_set_epoch.load(Ordering::Acquire);
+            let durable_configuration_set_epoch = self
+                .counters
+                .durable_configuration_set_epoch
+                .load(Ordering::Acquire);
             let all_volumes = search_request.scope == SearchScope::AllIndexedLocations;
             let phase_hook = s.search_test_hooks.on_phase.clone();
             let force_canonical_cold_scan = s.search_test_hooks.force_canonical_cold_scan;
@@ -2383,6 +2555,7 @@ impl IndexPipeline {
             Some(SearchContext {
                 query_visible_epoch,
                 dependency_set_epoch,
+                durable_configuration_set_epoch,
                 all_volumes,
                 rule_filter_active,
                 prefixes,
@@ -2405,11 +2578,21 @@ impl IndexPipeline {
                 if !s.store.is_open() {
                     return false;
                 }
-                if ctx.all_volumes
-                    && self.counters.dependency_set_epoch.load(Ordering::Acquire)
-                        != ctx.dependency_set_epoch
-                {
-                    return false;
+                if ctx.all_volumes {
+                    if include_data_epochs {
+                        if self.counters.dependency_set_epoch.load(Ordering::Acquire)
+                            != ctx.dependency_set_epoch
+                        {
+                            return false;
+                        }
+                    } else if self
+                        .counters
+                        .durable_configuration_set_epoch
+                        .load(Ordering::Acquire)
+                        != ctx.durable_configuration_set_epoch
+                    {
+                        return false;
+                    }
                 }
                 for dep in &ctx.dependencies {
                     let data_epoch = s
@@ -3913,6 +4096,11 @@ fn advance_query_visible_epoch_locked(
     }
     if dependency_set_changed || reason == QueryMutationReason::Forget {
         counters.dependency_set_epoch.fetch_add(1, Ordering::AcqRel);
+        if reason != QueryMutationReason::ProjectionResidency {
+            counters
+                .durable_configuration_set_epoch
+                .fetch_add(1, Ordering::AcqRel);
+        }
     }
     counters
         .query_visible_invalidations
@@ -4023,10 +4211,15 @@ fn is_entry_included_with(
         return true;
     }
     let mut prefix = setting.key.clone();
-    if !prefix.is_empty() && !prefix.ends_with('\\') {
-        prefix.push('\\');
-    }
-    let canonical = format!("{prefix}{}", String::from_utf16_lossy(&path_res.path));
+    let canonical = if !prefix.is_empty() {
+        if !prefix.ends_with('\\') {
+            prefix.push('\\');
+        }
+        let stripped = strip_volume_root_name(projection, volume_id, frn, path_res.path, &|| false);
+        format!("{prefix}{}", String::from_utf16_lossy(&stripped))
+    } else {
+        String::from_utf16_lossy(&path_res.path)
+    };
     is_path_included(setting, &canonical)
 }
 
@@ -4718,6 +4911,76 @@ mod tests {
         };
         let after_reconcile = pipeline.search_indexed(&notes_req, None, None);
         assert_eq!(after_reconcile.candidates.len(), 0);
+
+        pipeline.close();
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(PathBuf::from(format!("{}-wal", db_path.display())));
+        let _ = std::fs::remove_file(PathBuf::from(format!("{}-shm", db_path.display())));
+    }
+
+    #[test]
+    fn volume_exclude_rule_prunes_without_double_prefix() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let db_path = std::env::temp_dir().join(format!(
+            "ff_idx_rule_prune_{}_{nanos}.db",
+            std::process::id()
+        ));
+        let pipeline = IndexPipeline::new();
+        assert!(pipeline.open(&db_path.to_string_lossy(), None));
+
+        let key = VolumeKey::new([0x33u8; 16], 0x5555_1234);
+        let vol_id = pipeline.resolve_volume(&key);
+        assert!(pipeline.set_volume_available(vol_id, true, 1));
+        pipeline.set_volume_rules(
+            vol_id,
+            VolumeSetting {
+                key: r"C:\".to_owned(),
+                enabled: true,
+                rules: vec![ff_protocol::settings::DirectoryRule {
+                    path: r"C:\Excluded".to_owned(),
+                    include: false,
+                }],
+            },
+        );
+
+        assert!(pipeline.apply_mft_batch_v2(
+            vol_id,
+            &[
+                make_mft_v2(5, 5, "C:", K_FILE_ATTRIBUTE_DIRECTORY, 0),
+                make_mft_v2(10, 5, "Excluded", K_FILE_ATTRIBUTE_DIRECTORY, 0),
+                make_mft_v2(11, 10, "secret_excluded.txt", 0x20, 512),
+                make_mft_v2(20, 5, "Included", K_FILE_ATTRIBUTE_DIRECTORY, 0),
+                make_mft_v2(21, 20, "keep_included.txt", 0x20, 512),
+            ],
+        ));
+
+        let excluded_req = IndexedSearchRequest {
+            request_id: 1,
+            query: "secret_excluded".encode_utf16().collect(),
+            scope_path: Vec::new(),
+            scope: 3,
+            sort_field: 0,
+            descending: false,
+            max_results: 16,
+        };
+        let excluded_resp = pipeline.search_indexed(&excluded_req, None, None);
+        assert_eq!(excluded_resp.status, IndexedSearchStatus::Completed);
+        assert_eq!(
+            excluded_resp.candidates.len(),
+            0,
+            "C:\\Excluded\\secret_excluded.txt must be pruned without double C:\\C:\\ prefix"
+        );
+
+        let included_req = IndexedSearchRequest {
+            request_id: 2,
+            query: "keep_included".encode_utf16().collect(),
+            ..excluded_req
+        };
+        let included_resp = pipeline.search_indexed(&included_req, None, None);
+        assert_eq!(included_resp.status, IndexedSearchStatus::Completed);
+        assert_eq!(included_resp.candidates.len(), 1);
 
         pipeline.close();
         let _ = std::fs::remove_file(&db_path);

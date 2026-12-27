@@ -10,20 +10,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ff_indexstore::identity::VolumeKey;
+use ff_indexstore::identity::{VolumeKey, VolumeRowId};
 use ff_protocol::records::{MftRecordFixedV2, MftRecordV2};
 use ff_protocol::settings::{VolumeSetting, is_path_included, load_settings};
 use parking_lot::{Condvar, Mutex};
 use windows_sys::Win32::Foundation::{FILETIME, INVALID_HANDLE_VALUE, MAX_PATH};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_ID_BOTH_DIR_INFO,
-    FILE_LIST_DIRECTORY, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FileIdBothDirectoryInfo, GetDriveTypeW, GetFileInformationByHandleEx, GetLogicalDrives,
-    OPEN_EXISTING,
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL,
+    FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FileIdBothDirectoryInfo, GetDriveTypeW, GetFileInformationByHandle,
+    GetFileInformationByHandleEx, GetLogicalDrives, OPEN_EXISTING,
 };
-
-const DRIVE_FIXED: u32 = 3;
 use windows_sys::Win32::System::Environment::GetEnvironmentVariableW;
 use windows_sys::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
@@ -34,6 +32,7 @@ use crate::volume_identity::resolve_volume_key_for_drive_letter;
 use crate::volume_session_manager::VolumeSessionManager;
 use crate::win32_util::{RawHandleGuard, extended_api_path_u16, to_wide_nul, wide_to_string};
 
+const DRIVE_FIXED: u32 = 3;
 const K_SHALLOW_PASS_MAX_DEPTH: usize = 3;
 const K_SHALLOW_PASS_MAX_DIRS: usize = 4096;
 const K_MAX_PARALLEL_DRIVES: usize = 2;
@@ -43,6 +42,7 @@ const K_PUBLISH_CADENCE: Duration = Duration::from_millis(1500);
 const K_PAUSE_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const K_COMPLETED_DRIVE_REFRESH_INTERVAL: Duration = Duration::from_secs(30 * 60);
 const K_SYNTHETIC_PARENT_BASE: u64 = 0x4000_0000_0000_0000;
+const K_NTFS_DEFAULT_ROOT_FRN: u64 = 5;
 
 pub type SnapshotPublishCallback = Arc<dyn Fn() + Send + Sync>;
 
@@ -57,7 +57,8 @@ struct CrawlerState {
 
 struct DriveWork {
     drive_letter: u16,
-    volume_row_id: ff_indexstore::identity::VolumeRowId,
+    volume_row_id: VolumeRowId,
+    root_frn: u64,
     setting: VolumeSetting,
 }
 
@@ -172,7 +173,15 @@ impl BackgroundVolumeCrawler {
         }
 
         while !self.stopping.load(Ordering::Acquire) {
-            if self.should_yield(0, self.state.lock().settings_generation) {
+            let settings_gen = {
+                let guard = self.state.lock();
+                if !guard.running {
+                    break;
+                }
+                guard.settings_generation
+            };
+
+            if self.should_yield(0, settings_gen) {
                 let mut guard = self.state.lock();
                 if !guard.running {
                     break;
@@ -181,7 +190,6 @@ impl BackgroundVolumeCrawler {
                 continue;
             }
 
-            let settings_gen = self.state.lock().settings_generation;
             let loaded = load_settings(false);
             let drives = self.discover_eligible_drives(&loaded.indexing);
 
@@ -194,7 +202,11 @@ impl BackgroundVolumeCrawler {
                 continue;
             }
 
-            // Phase 1: Priority %USERPROFILE% + shallow top-3 pass on each eligible drive.
+            // Cross-phase visited-directory FRN deduplication per volume.
+            let visited_by_volume: Arc<Mutex<HashMap<VolumeRowId, HashSet<u64>>>> =
+                Arc::new(Mutex::new(HashMap::new()));
+
+            // Phase 1a: Seed real volume root records + priority %USERPROFILE% ancestor chain.
             if let Some(user_profile) = query_user_profile_u16() {
                 let user_drive = user_profile
                     .first()
@@ -203,32 +215,55 @@ impl BackgroundVolumeCrawler {
                     .unwrap_or(0);
                 if let Some(work) = drives.iter().find(|d| d.drive_letter == user_drive)
                     && !self.should_yield(work.drive_letter, settings_gen)
+                    && let Some((seed_records, target_frn)) = build_root_and_ancestor_chain(
+                        work.drive_letter,
+                        work.root_frn,
+                        &user_profile,
+                    )
                 {
+                    if !seed_records.is_empty() {
+                        let _ = self
+                            .pipeline
+                            .apply_mft_batch_v2(work.volume_row_id, &seed_records);
+                        self.trigger_publish(false);
+                    }
                     let mut seed_queue = VecDeque::new();
-                    seed_queue.push_back((user_profile, 0usize, 0u64));
+                    seed_queue.push_back((user_profile, 0usize, target_frn));
                     self.crawl_bfs(
                         work,
                         seed_queue,
                         K_SHALLOW_PASS_MAX_DEPTH,
                         K_SHALLOW_PASS_MAX_DIRS,
                         settings_gen,
+                        &visited_by_volume,
                     );
                 }
             }
 
+            // Phase 1b: Shallow top-3 quick pass on each eligible drive.
             for work in &drives {
                 if self.should_yield(work.drive_letter, settings_gen) {
                     continue;
                 }
+                let root_record = make_dir_record_v2(
+                    work.root_frn,
+                    work.root_frn,
+                    &[work.drive_letter, b':' as u16],
+                );
+                let _ = self
+                    .pipeline
+                    .apply_mft_batch_v2(work.volume_row_id, &[root_record]);
+
                 let root = vec![work.drive_letter, b':' as u16, b'\\' as u16];
                 let mut queue = VecDeque::new();
-                queue.push_back((root, 0usize, 5u64));
+                queue.push_back((root, 0usize, work.root_frn));
                 self.crawl_bfs(
                     work,
                     queue,
                     K_SHALLOW_PASS_MAX_DEPTH,
                     K_SHALLOW_PASS_MAX_DIRS,
                     settings_gen,
+                    &visited_by_volume,
                 );
             }
 
@@ -243,9 +278,11 @@ impl BackgroundVolumeCrawler {
                         continue;
                     }
                     let crawler = Arc::clone(self);
+                    let visited = Arc::clone(&visited_by_volume);
                     let w = DriveWork {
                         drive_letter: work.drive_letter,
                         volume_row_id: work.volume_row_id,
+                        root_frn: work.root_frn,
                         setting: work.setting.clone(),
                     };
                     handles.push(
@@ -262,17 +299,28 @@ impl BackgroundVolumeCrawler {
                                         THREAD_PRIORITY_BELOW_NORMAL,
                                     );
                                 }
+                                let root_record = make_dir_record_v2(
+                                    w.root_frn,
+                                    w.root_frn,
+                                    &[w.drive_letter, b':' as u16],
+                                );
+                                let _ = crawler
+                                    .pipeline
+                                    .apply_mft_batch_v2(w.volume_row_id, &[root_record]);
+
                                 let root = vec![w.drive_letter, b':' as u16, b'\\' as u16];
                                 let mut queue = VecDeque::new();
-                                queue.push_back((root, 0usize, 5u64));
+                                queue.push_back((root, 0usize, w.root_frn));
                                 let completed = crawler.crawl_bfs(
                                     &w,
                                     queue,
                                     usize::MAX,
                                     usize::MAX,
                                     settings_gen,
+                                    &visited,
                                 );
                                 if completed {
+                                    let _ = crawler.pipeline.mark_scan_complete(w.volume_row_id);
                                     crawler
                                         .state
                                         .lock()
@@ -288,7 +336,6 @@ impl BackgroundVolumeCrawler {
                 }
             }
 
-            // Sleep until settings change, unpause, or refresh interval elapses.
             let mut guard = self.state.lock();
             if !guard.running {
                 break;
@@ -298,21 +345,29 @@ impl BackgroundVolumeCrawler {
     }
 
     fn discover_eligible_drives(&self, settings: &[VolumeSetting]) -> Vec<DriveWork> {
+        // Snapshot pause/completion tables and release `state` lock before any I/O or pipeline calls.
+        let (paused_drives, completed_drives) = {
+            let guard = self.state.lock();
+            (guard.paused_drives.clone(), guard.completed_drives.clone())
+        };
+
         let mut out = Vec::new();
         // SAFETY: `GetLogicalDrives` takes no pointers and returns a 26-bit drive mask.
         let mask = unsafe { GetLogicalDrives() };
         let now = Instant::now();
 
-        let guard = self.state.lock();
         for idx in 0..26u32 {
+            if self.stopping.load(Ordering::Acquire) {
+                break;
+            }
             if (mask & (1u32 << idx)) == 0 {
                 continue;
             }
             let drive = b'A' as u16 + idx as u16;
-            if guard.paused_drives.contains(&drive) {
+            if paused_drives.contains(&drive) {
                 continue;
             }
-            if let Some(done_at) = guard.completed_drives.get(&drive)
+            if let Some(done_at) = completed_drives.get(&drive)
                 && now.duration_since(*done_at) < K_COMPLETED_DRIVE_REFRESH_INTERVAL
             {
                 continue;
@@ -334,6 +389,9 @@ impl BackgroundVolumeCrawler {
             if row_id.0 <= 0 {
                 continue;
             }
+            let root_frn = query_directory_file_id_u64(&[drive, b':' as u16, b'\\' as u16])
+                .unwrap_or(K_NTFS_DEFAULT_ROOT_FRN);
+
             let now_ts = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());
@@ -344,6 +402,7 @@ impl BackgroundVolumeCrawler {
             out.push(DriveWork {
                 drive_letter: drive,
                 volume_row_id: row_id,
+                root_frn,
                 setting,
             });
         }
@@ -357,6 +416,7 @@ impl BackgroundVolumeCrawler {
         max_depth: usize,
         max_dirs: usize,
         settings_gen: u64,
+        visited_by_volume: &Arc<Mutex<HashMap<VolumeRowId, HashSet<u64>>>>,
     ) -> bool {
         let mut visited_dirs = 0usize;
         let mut batch = Vec::with_capacity(K_BATCH_RECORD_LIMIT);
@@ -379,7 +439,6 @@ impl BackgroundVolumeCrawler {
             if !is_path_included(&work.setting, &dir_utf8) {
                 continue;
             }
-            visited_dirs += 1;
 
             let mut ext_path = extended_api_path_u16(&dir_path);
             ext_path.push(0);
@@ -402,6 +461,19 @@ impl BackgroundVolumeCrawler {
             let Some(dir_handle) = RawHandleGuard::from_raw(raw_handle) else {
                 continue;
             };
+
+            let dir_frn = query_handle_file_id_u64(dir_handle.as_raw()).unwrap_or(parent_ref);
+            let already_crawled = {
+                let mut vmap = visited_by_volume.lock();
+                let set = vmap.entry(work.volume_row_id).or_default();
+                !set.insert(dir_frn)
+            };
+            // Skip re-crawling already visited directory contents in Phase 2 (deep BFS),
+            // while still expanding queued subdirectories only when discovered fresh.
+            if already_crawled && max_depth == usize::MAX && depth > 0 {
+                continue;
+            }
+            visited_dirs += 1;
 
             loop {
                 if self.should_yield(work.drive_letter, settings_gen) {
@@ -497,14 +569,27 @@ impl BackgroundVolumeCrawler {
                             });
 
                             if is_dir && !is_reparse && depth < max_depth {
-                                let mut child_path =
-                                    Vec::with_capacity(dir_path.len() + 1 + name_u16.len());
-                                child_path.extend_from_slice(&dir_path);
-                                if !child_path.ends_with(&[b'\\' as u16]) {
-                                    child_path.push(b'\\' as u16);
+                                let already_seen = {
+                                    let vmap = visited_by_volume.lock();
+                                    vmap.get(&work.volume_row_id)
+                                        .is_some_and(|set| set.contains(&file_ref))
+                                };
+                                // Always traverse Phase 1 shallow or unseen directories; in Phase 2,
+                                // re-enter shallow-visited dirs only up to shallow depth boundary
+                                // or always queue unseen subtrees.
+                                if !already_seen
+                                    || (max_depth == usize::MAX
+                                        && depth <= K_SHALLOW_PASS_MAX_DEPTH)
+                                {
+                                    let mut child_path =
+                                        Vec::with_capacity(dir_path.len() + 1 + name_u16.len());
+                                    child_path.extend_from_slice(&dir_path);
+                                    if !child_path.ends_with(&[b'\\' as u16]) {
+                                        child_path.push(b'\\' as u16);
+                                    }
+                                    child_path.extend_from_slice(&name_u16);
+                                    queue.push_back((child_path, depth + 1, file_ref));
                                 }
-                                child_path.extend_from_slice(&name_u16);
-                                queue.push_back((child_path, depth + 1, file_ref));
                             }
 
                             if batch.len() >= K_BATCH_RECORD_LIMIT {
@@ -553,6 +638,86 @@ impl BackgroundVolumeCrawler {
             }
         }
     }
+}
+
+fn make_dir_record_v2(frn: u64, parent_frn: u64, name: &[u16]) -> MftRecordV2 {
+    let name_len = u16::try_from(name.len()).unwrap_or(u16::MAX);
+    MftRecordV2 {
+        fixed: MftRecordFixedV2 {
+            file_reference_number: frn,
+            parent_file_reference_number: parent_frn,
+            file_attributes: FILE_ATTRIBUTE_DIRECTORY,
+            file_name_length_chars: name_len,
+            ..Default::default()
+        },
+        file_name: name.to_vec(),
+    }
+}
+
+fn build_root_and_ancestor_chain(
+    drive_letter: u16,
+    root_frn: u64,
+    target_dir: &[u16],
+) -> Option<(Vec<MftRecordV2>, u64)> {
+    if target_dir.len() < 2 || target_dir[1] != b':' as u16 {
+        return None;
+    }
+    let mut records = Vec::new();
+    records.push(make_dir_record_v2(
+        root_frn,
+        root_frn,
+        &[drive_letter, b':' as u16],
+    ));
+
+    let mut current_path = vec![drive_letter, b':' as u16];
+    let mut current_parent_frn = root_frn;
+    let mut tail = &target_dir[2..];
+    while tail.first() == Some(&(b'\\' as u16)) || tail.first() == Some(&(b'/' as u16)) {
+        tail = &tail[1..];
+    }
+
+    for seg in tail.split(|&ch| ch == b'\\' as u16 || ch == b'/' as u16) {
+        if seg.is_empty() {
+            continue;
+        }
+        current_path.push(b'\\' as u16);
+        current_path.extend_from_slice(seg);
+        let seg_frn = query_directory_file_id_u64(&current_path)?;
+        records.push(make_dir_record_v2(seg_frn, current_parent_frn, seg));
+        current_parent_frn = seg_frn;
+    }
+
+    Some((records, current_parent_frn))
+}
+
+fn query_directory_file_id_u64(dir_path: &[u16]) -> Option<u64> {
+    let mut ext = extended_api_path_u16(dir_path);
+    ext.push(0);
+    // SAFETY: `ext` is NUL-terminated; opens metadata-only directory handle with `OPEN_EXISTING`.
+    let raw = unsafe {
+        CreateFileW(
+            ext.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_NO_RECALL,
+            ptr::null_mut(),
+        )
+    };
+    let guard = RawHandleGuard::from_raw(raw)?;
+    query_handle_file_id_u64(guard.as_raw())
+}
+
+fn query_handle_file_id_u64(handle: windows_sys::Win32::Foundation::HANDLE) -> Option<u64> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `handle` is an open file/directory handle and `info` is stack-allocated.
+    let ok = unsafe { GetFileInformationByHandle(handle, &raw mut info) };
+    if ok == 0 {
+        return None;
+    }
+    let id = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    if id == 0 { None } else { Some(id) }
 }
 
 const fn offset_of_file_id_both_dir_name() -> usize {

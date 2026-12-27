@@ -1557,15 +1557,19 @@ pub fn parent_navigation_path(path: &str) -> Option<String> {
     }
 
     if let Some(rest) = normalized.strip_prefix("\\\\?\\UNC\\") {
-        let server_end = rest.find('\\').map(|o| 8 + o)?;
-        let share_end = normalized[server_end + 1..]
-            .find('\\')
-            .map(|o| server_end + 1 + o)?;
+        let Some(server_rel) = rest.find('\\') else {
+            return Some(String::new());
+        };
+        let server_end = 8 + server_rel;
+        let Some(share_rel) = normalized[server_end + 1..].find('\\') else {
+            return Some(String::new());
+        };
+        let share_end = server_end + 1 + share_rel;
         if normalized.len() == share_end {
             return Some(String::new());
         }
         let slash = normalized.rfind('\\')?;
-        if slash <= share_end {
+        if slash < share_end {
             return Some(String::new());
         }
         return Some(normalized[..slash].to_owned());
@@ -1577,15 +1581,19 @@ pub fn parent_navigation_path(path: &str) -> Option<String> {
     }
 
     if let Some(rest) = normalized.strip_prefix("\\\\") {
-        let server_end = rest.find('\\').map(|o| 2 + o)?;
-        let share_end = normalized[server_end + 1..]
-            .find('\\')
-            .map(|o| server_end + 1 + o)?;
+        let Some(server_rel) = rest.find('\\') else {
+            return Some(String::new());
+        };
+        let server_end = 2 + server_rel;
+        let Some(share_rel) = normalized[server_end + 1..].find('\\') else {
+            return Some(String::new());
+        };
+        let share_end = server_end + 1 + share_rel;
         if normalized.len() == share_end {
             return Some(String::new());
         }
         let slash = normalized.rfind('\\')?;
-        if slash <= share_end {
+        if slash < share_end {
             return Some(String::new());
         }
         return Some(normalized[..slash].to_owned());
@@ -1631,5 +1639,15 @@ mod tests {
         let decoded = deserialize_state(&json).unwrap();
         assert_eq!(decoded.open_tabs.len(), 2);
         assert!(decoded.open_tabs[1].is_home());
+
+        assert_eq!(parent_navigation_path(r"\\server"), Some(String::new()));
+        assert_eq!(
+            parent_navigation_path(r"\\?\UNC\server"),
+            Some(String::new())
+        );
+        assert_eq!(
+            parent_navigation_path(r"\\?\UNC\server\share\"),
+            Some(String::new())
+        );
     }
 }
