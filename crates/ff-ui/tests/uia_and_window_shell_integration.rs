@@ -27,14 +27,19 @@ use ff_ui_win32::uia_bridge::{
 };
 use ff_ui_win32::util::{dpi_scale_for_window, from_wide, to_wide_null};
 use parking_lot::Mutex;
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_ABANDONED, WAIT_OBJECT_0, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::Com::SAFEARRAY;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{
     SafeArrayDestroy, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound,
 };
-use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId};
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, GetCurrentThreadId, INFINITE, ReleaseMutex,
+    WaitForSingleObject,
+};
 use windows::Win32::UI::Accessibility::{
     ExpandCollapseState_Collapsed, IExpandCollapseProvider, IInvokeProvider,
     IRawElementProviderAdviseEvents, IRawElementProviderFragment, IRawElementProviderFragmentRoot,
@@ -52,15 +57,53 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, EnumThreadWindows, FindWindowExW,
     GWLP_USERDATA, GetClassNameW, GetClientRect, GetWindowLongPtrW, IsWindow, LB_GETCOUNT,
     LB_GETCURSEL, MSG, NCCALCSIZE_PARAMS, PM_NOREMOVE, PM_REMOVE, PeekMessageW, PostMessageW,
-    PostQuitMessage, RegisterClassW, SW_HIDE, SendMessageW, SetWindowLongPtrW, TranslateMessage,
-    WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_GETOBJECT, WM_KEYDOWN, WM_NCCALCSIZE, WM_NCHITTEST,
-    WM_NCMOUSEMOVE, WM_PAINT, WM_QUIT, WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOW, SendMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CLOSE,
+    WM_GETOBJECT, WM_KEYDOWN, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCMOUSEMOVE, WM_PAINT, WM_QUIT,
+    WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 use windows_core::{BOOL, Interface, PCWSTR};
 
 const K_GR_GDIOBJECTS: u32 = 0;
 
 static PROCESS_WINDOW_GUARD: Mutex<()> = Mutex::new(());
+
+struct CrossProcessWindowGuard {
+    named_mutex: HANDLE,
+    _process_guard: parking_lot::MutexGuard<'static, ()>,
+}
+
+impl Drop for CrossProcessWindowGuard {
+    fn drop(&mut self) {
+        if !self.named_mutex.is_invalid() && !self.named_mutex.0.is_null() {
+            // SAFETY: `self.named_mutex` was acquired by `WaitForSingleObject` on this thread.
+            unsafe {
+                let _ = ReleaseMutex(self.named_mutex);
+                let _ = CloseHandle(self.named_mutex);
+            }
+        }
+    }
+}
+
+fn acquire_ui_test_window_guard() -> CrossProcessWindowGuard {
+    let process_guard = PROCESS_WINDOW_GUARD.lock();
+    let name_w = to_wide_null(r"Local\FastFiles.UiTestWindowGuard");
+    // SAFETY: Creating/opening cross-process named Win32 mutex and waiting for exclusive ownership.
+    let named_mutex = unsafe {
+        let h = CreateMutexW(None, false, PCWSTR(name_w.as_ptr())).expect("CreateMutexW");
+        let wait_res = WaitForSingleObject(h, INFINITE);
+        assert!(
+            wait_res == WAIT_OBJECT_0 || wait_res == WAIT_ABANDONED,
+            "WaitForSingleObject failed: {:?}",
+            wait_res
+        );
+        h
+    };
+    CrossProcessWindowGuard {
+        named_mutex,
+        _process_guard: process_guard,
+    }
+}
 
 #[link(name = "user32")]
 unsafe extern "system" {
@@ -232,7 +275,7 @@ fn read_safearray_i32(psa: *const SAFEARRAY) -> Vec<i32> {
 
 #[test]
 fn uia_bridge_live_com_navigation_physical_bounds_invoke_and_retirement() {
-    let _win_guard = PROCESS_WINDOW_GUARD.lock();
+    let _win_guard = acquire_ui_test_window_guard();
     let hwnd_guard = create_positioned_uia_test_hwnd(150, 140, 800, 600);
     let hwnd = hwnd_guard.as_raw();
 
@@ -566,7 +609,7 @@ fn uia_bridge_live_com_navigation_physical_bounds_invoke_and_retirement() {
 
 #[test]
 fn owned_message_drain_on_real_hwnd_preserves_wm_quit_and_frees_payloads() {
-    let _win_guard = PROCESS_WINDOW_GUARD.lock();
+    let _win_guard = acquire_ui_test_window_guard();
     let handle = std::thread::spawn(|| {
         let hwnd_guard = create_positioned_uia_test_hwnd(0, 0, 200, 200);
         let hwnd = hwnd_guard.as_raw();
@@ -752,7 +795,7 @@ fn run_window_shell_smoke_cycle() -> (u32, u32) {
 
 #[test]
 fn window_shell_hwnd_smoke_nccalcsize_htmaxbutton_uia_and_zero_leak_teardown() {
-    let _win_guard = PROCESS_WINDOW_GUARD.lock();
+    let _win_guard = acquire_ui_test_window_guard();
     let handle = std::thread::spawn(|| {
         // Cycle 1 warms process-wide D2D/DWrite/uxtheme/COM caches.
         let _ = run_window_shell_smoke_cycle();
@@ -811,7 +854,7 @@ fn pump_current_thread_messages() {
 
 #[test]
 fn handle_message_filter_rejects_secondary_windows_without_crash() {
-    let _win_guard = PROCESS_WINDOW_GUARD.lock();
+    let _win_guard = acquire_ui_test_window_guard();
     let dir = tempfile::tempdir().expect("tempdir");
     let sample = dir.path().join("sample.txt");
     std::fs::write(&sample, "quick look regression sample\n").expect("write sample");
@@ -898,7 +941,7 @@ fn handle_message_filter_rejects_secondary_windows_without_crash() {
 
 #[test]
 fn uia_snapshot_leaf_priority_when_leaves_inserted_before_parents() {
-    let _win_guard = PROCESS_WINDOW_GUARD.lock();
+    let _win_guard = acquire_ui_test_window_guard();
     let hwnd_guard = create_positioned_uia_test_hwnd(120, 100, 800, 600);
     let hwnd = hwnd_guard.as_raw();
 
@@ -1023,9 +1066,16 @@ fn uia_snapshot_leaf_priority_when_leaves_inserted_before_parents() {
 
 #[test]
 fn command_palette_keyboard_navigation_from_focused_edit_subclass() {
-    let _win_guard = PROCESS_WINDOW_GUARD.lock();
+    let _win_guard = acquire_ui_test_window_guard();
     let handle = std::thread::spawn(|| {
         let owner = create_positioned_uia_test_hwnd(80, 80, 900, 680);
+        // SAFETY: Making owner visible & foreground before showing `CommandPalette` ensures
+        // Windows grants keyboard activation to the popup without immediate `WA_INACTIVE`.
+        unsafe {
+            let _ = ShowWindow(owner.as_raw(), SW_SHOW);
+            let _ = SetForegroundWindow(owner.as_raw());
+        }
+        pump_current_thread_messages();
         let executed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let exec_cb = Arc::clone(&executed);
 

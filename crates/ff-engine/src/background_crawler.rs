@@ -202,8 +202,12 @@ impl BackgroundVolumeCrawler {
                 continue;
             }
 
-            // Cross-phase visited-directory FRN deduplication per volume.
-            let visited_by_volume: Arc<Mutex<HashMap<VolumeRowId, HashSet<u64>>>> =
+            // Track Phase 1 shallow-visited FRNs (to skip redundant file upserts in Phase 2)
+            // separately from Phase 2 deep-visited FRNs (cycle/re-visit guard) so Phase 2
+            // never aborts before descending from depth 1..3 into depth 4+.
+            let shallow_visited: Arc<Mutex<HashMap<VolumeRowId, HashSet<u64>>>> =
+                Arc::new(Mutex::new(HashMap::new()));
+            let deep_visited: Arc<Mutex<HashMap<VolumeRowId, HashSet<u64>>>> =
                 Arc::new(Mutex::new(HashMap::new()));
 
             // Phase 1a: Seed real volume root records + priority %USERPROFILE% ancestor chain.
@@ -235,7 +239,9 @@ impl BackgroundVolumeCrawler {
                         K_SHALLOW_PASS_MAX_DEPTH,
                         K_SHALLOW_PASS_MAX_DIRS,
                         settings_gen,
-                        &visited_by_volume,
+                        &shallow_visited,
+                        &deep_visited,
+                        false,
                     );
                 }
             }
@@ -263,7 +269,9 @@ impl BackgroundVolumeCrawler {
                     K_SHALLOW_PASS_MAX_DEPTH,
                     K_SHALLOW_PASS_MAX_DIRS,
                     settings_gen,
-                    &visited_by_volume,
+                    &shallow_visited,
+                    &deep_visited,
+                    false,
                 );
             }
 
@@ -278,7 +286,8 @@ impl BackgroundVolumeCrawler {
                         continue;
                     }
                     let crawler = Arc::clone(self);
-                    let visited = Arc::clone(&visited_by_volume);
+                    let shallow_ref = Arc::clone(&shallow_visited);
+                    let deep_ref = Arc::clone(&deep_visited);
                     let w = DriveWork {
                         drive_letter: work.drive_letter,
                         volume_row_id: work.volume_row_id,
@@ -317,7 +326,9 @@ impl BackgroundVolumeCrawler {
                                     usize::MAX,
                                     usize::MAX,
                                     settings_gen,
-                                    &visited,
+                                    &shallow_ref,
+                                    &deep_ref,
+                                    true,
                                 );
                                 if completed {
                                     let _ = crawler.pipeline.mark_scan_complete(w.volume_row_id);
@@ -409,6 +420,7 @@ impl BackgroundVolumeCrawler {
         out
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn crawl_bfs(
         &self,
         work: &DriveWork,
@@ -416,7 +428,9 @@ impl BackgroundVolumeCrawler {
         max_depth: usize,
         max_dirs: usize,
         settings_gen: u64,
-        visited_by_volume: &Arc<Mutex<HashMap<VolumeRowId, HashSet<u64>>>>,
+        shallow_visited: &Arc<Mutex<HashMap<VolumeRowId, HashSet<u64>>>>,
+        deep_visited: &Arc<Mutex<HashMap<VolumeRowId, HashSet<u64>>>>,
+        is_deep_phase: bool,
     ) -> bool {
         let mut visited_dirs = 0usize;
         let mut batch = Vec::with_capacity(K_BATCH_RECORD_LIMIT);
@@ -463,16 +477,22 @@ impl BackgroundVolumeCrawler {
             };
 
             let dir_frn = query_handle_file_id_u64(dir_handle.as_raw()).unwrap_or(parent_ref);
-            let already_crawled = {
-                let mut vmap = visited_by_volume.lock();
-                let set = vmap.entry(work.volume_row_id).or_default();
-                !set.insert(dir_frn)
+            let skip_duplicate_files = if is_deep_phase {
+                let mut dmap = deep_visited.lock();
+                if !dmap.entry(work.volume_row_id).or_default().insert(dir_frn) {
+                    continue;
+                }
+                drop(dmap);
+                let smap = shallow_visited.lock();
+                smap.get(&work.volume_row_id)
+                    .is_some_and(|set| set.contains(&dir_frn))
+            } else {
+                let mut smap = shallow_visited.lock();
+                if !smap.entry(work.volume_row_id).or_default().insert(dir_frn) {
+                    continue;
+                }
+                false
             };
-            // Skip re-crawling already visited directory contents in Phase 2 (deep BFS),
-            // while still expanding queued subdirectories only when discovered fresh.
-            if already_crawled && max_depth == usize::MAX && depth > 0 {
-                continue;
-            }
             visited_dirs += 1;
 
             loop {
@@ -535,52 +555,54 @@ impl BackgroundVolumeCrawler {
                             let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
                             let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
 
-                            let name_len = u16::try_from(name_u16.len()).unwrap_or(u16::MAX);
-                            batch.push(MftRecordV2 {
-                                fixed: MftRecordFixedV2 {
-                                    file_reference_number: file_ref,
-                                    parent_file_reference_number: parent_ref,
-                                    creation_time: filetime_to_u64(FILETIME {
-                                        dwLowDateTime: info.CreationTime as u32,
-                                        dwHighDateTime: (info.CreationTime >> 32) as u32,
-                                    }),
-                                    last_modified_time: filetime_to_u64(FILETIME {
-                                        dwLowDateTime: info.LastWriteTime as u32,
-                                        dwHighDateTime: (info.LastWriteTime >> 32) as u32,
-                                    }),
-                                    last_access_time: filetime_to_u64(FILETIME {
-                                        dwLowDateTime: info.LastAccessTime as u32,
-                                        dwHighDateTime: (info.LastAccessTime >> 32) as u32,
-                                    }),
-                                    size_bytes: if info.EndOfFile > 0 {
-                                        info.EndOfFile as u64
-                                    } else {
-                                        0
+                            if !skip_duplicate_files {
+                                let name_len = u16::try_from(name_u16.len()).unwrap_or(u16::MAX);
+                                batch.push(MftRecordV2 {
+                                    fixed: MftRecordFixedV2 {
+                                        file_reference_number: file_ref,
+                                        parent_file_reference_number: parent_ref,
+                                        creation_time: filetime_to_u64(FILETIME {
+                                            dwLowDateTime: info.CreationTime as u32,
+                                            dwHighDateTime: (info.CreationTime >> 32) as u32,
+                                        }),
+                                        last_modified_time: filetime_to_u64(FILETIME {
+                                            dwLowDateTime: info.LastWriteTime as u32,
+                                            dwHighDateTime: (info.LastWriteTime >> 32) as u32,
+                                        }),
+                                        last_access_time: filetime_to_u64(FILETIME {
+                                            dwLowDateTime: info.LastAccessTime as u32,
+                                            dwHighDateTime: (info.LastAccessTime >> 32) as u32,
+                                        }),
+                                        size_bytes: if info.EndOfFile > 0 {
+                                            info.EndOfFile as u64
+                                        } else {
+                                            0
+                                        },
+                                        allocated_size_bytes: if info.AllocationSize > 0 {
+                                            info.AllocationSize as u64
+                                        } else {
+                                            0
+                                        },
+                                        file_attributes: attrs,
+                                        file_name_length_chars: name_len,
                                     },
-                                    allocated_size_bytes: if info.AllocationSize > 0 {
-                                        info.AllocationSize as u64
-                                    } else {
-                                        0
-                                    },
-                                    file_attributes: attrs,
-                                    file_name_length_chars: name_len,
-                                },
-                                file_name: name_u16.clone(),
-                            });
+                                    file_name: name_u16.clone(),
+                                });
+                            }
 
                             if is_dir && !is_reparse && depth < max_depth {
-                                let already_seen = {
-                                    let vmap = visited_by_volume.lock();
-                                    vmap.get(&work.volume_row_id)
+                                let visited_target = if is_deep_phase {
+                                    deep_visited
+                                        .lock()
+                                        .get(&work.volume_row_id)
+                                        .is_some_and(|set| set.contains(&file_ref))
+                                } else {
+                                    shallow_visited
+                                        .lock()
+                                        .get(&work.volume_row_id)
                                         .is_some_and(|set| set.contains(&file_ref))
                                 };
-                                // Always traverse Phase 1 shallow or unseen directories; in Phase 2,
-                                // re-enter shallow-visited dirs only up to shallow depth boundary
-                                // or always queue unseen subtrees.
-                                if !already_seen
-                                    || (max_depth == usize::MAX
-                                        && depth <= K_SHALLOW_PASS_MAX_DEPTH)
-                                {
+                                if !visited_target {
                                     let mut child_path =
                                         Vec::with_capacity(dir_path.len() + 1 + name_u16.len());
                                     child_path.extend_from_slice(&dir_path);
@@ -768,4 +790,113 @@ fn query_user_profile_u16() -> Option<Vec<u16>> {
     }
     buf.truncate(len as usize);
     Some(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use ff_protocol::ui_protocol::{IndexedSearchRequest, IndexedSearchStatus};
+
+    use super::*;
+    use crate::privileged_connection::PrivilegedConnection;
+
+    #[test]
+    fn deep_phase_traverses_depth_4_past_shallow_visited_ancestors() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let base = std::env::temp_dir().join(format!("ff_bg_deep_{}_{nanos}", std::process::id()));
+        let deep_dir = base.join("d1").join("d2").join("d3").join("d4");
+        std::fs::create_dir_all(&deep_dir).unwrap();
+        std::fs::write(deep_dir.join("depth4_target.txt"), b"ok").unwrap();
+
+        let db_path = base.join("crawl.db");
+        let pipeline = Arc::new(IndexPipeline::new());
+        assert!(pipeline.open(&db_path.to_string_lossy(), None));
+
+        let base_u16: Vec<u16> = base.to_string_lossy().encode_utf16().collect();
+        let drive = ascii_upper_u16(base_u16[0]);
+        let key = VolumeKey::new([0x44u8; 16], 0x1122_3344);
+        let vol_id = pipeline.resolve_volume(&key);
+        let root_frn = query_directory_file_id_u64(&[drive, b':' as u16, b'\\' as u16])
+            .unwrap_or(K_NTFS_DEFAULT_ROOT_FRN);
+
+        let prefix = format!("{}:", char::from_u32(u32::from(drive)).unwrap_or('C'));
+        pipeline.set_volume_rules(
+            vol_id,
+            VolumeSetting {
+                key: prefix,
+                enabled: true,
+                rules: Vec::new(),
+            },
+        );
+        let (seed_records, seed_frn) =
+            build_root_and_ancestor_chain(drive, root_frn, &base_u16).unwrap();
+        assert!(pipeline.apply_mft_batch_v2(vol_id, &seed_records));
+
+        let conn = Arc::new(PrivilegedConnection::new());
+        let vm = Arc::new(VolumeSessionManager::new(conn, Arc::clone(&pipeline)));
+        let crawler = BackgroundVolumeCrawler::new(Arc::clone(&pipeline), vm);
+        crawler.state.lock().running = true;
+
+        let work = DriveWork {
+            drive_letter: drive,
+            volume_row_id: vol_id,
+            root_frn,
+            setting: VolumeSetting {
+                key: format!("{}:", char::from_u32(u32::from(drive)).unwrap_or('C')),
+                enabled: true,
+                rules: Vec::new(),
+            },
+        };
+
+        let shallow_visited = Arc::new(Mutex::new(HashMap::new()));
+        let deep_visited = Arc::new(Mutex::new(HashMap::new()));
+
+        // Phase 1 shallow crawl stops at depth 3 (d1/d2/d3), so d4/depth4_target.txt is not visited yet.
+        let mut q1 = VecDeque::new();
+        q1.push_back((base_u16.clone(), 0usize, seed_frn));
+        assert!(crawler.crawl_bfs(
+            &work,
+            q1,
+            K_SHALLOW_PASS_MAX_DEPTH,
+            K_SHALLOW_PASS_MAX_DIRS,
+            0,
+            &shallow_visited,
+            &deep_visited,
+            false,
+        ));
+
+        let req = IndexedSearchRequest {
+            request_id: 1,
+            query: "depth4_target".encode_utf16().collect(),
+            scope_path: Vec::new(),
+            scope: 3,
+            sort_field: 0,
+            descending: false,
+            max_results: 8,
+        };
+        let after_phase1 = pipeline.search_indexed(&req, None, None);
+        assert_eq!(after_phase1.candidates.len(), 0);
+
+        // Phase 2 deep crawl must descend past shallow-visited depth 0..3 ancestors to depth 4.
+        let mut q2 = VecDeque::new();
+        q2.push_back((base_u16, 0usize, seed_frn));
+        assert!(crawler.crawl_bfs(
+            &work,
+            q2,
+            usize::MAX,
+            usize::MAX,
+            0,
+            &shallow_visited,
+            &deep_visited,
+            true,
+        ));
+
+        let after_phase2 = pipeline.search_indexed(&req, None, None);
+        assert_eq!(after_phase2.status, IndexedSearchStatus::Completed);
+        assert_eq!(after_phase2.candidates.len(), 1);
+
+        pipeline.close();
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

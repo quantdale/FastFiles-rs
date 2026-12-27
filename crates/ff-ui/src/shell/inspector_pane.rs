@@ -247,6 +247,13 @@ impl ExplorerInspectorPane {
         folder_summary_total_bytes_known: bool,
         folder_summary_path: &str,
     ) {
+        let prev_primary = (self.items.len() == 1).then(|| self.items[0].full_path.clone());
+        let next_primary = (items.len() == 1).then(|| items[0].full_path.clone());
+        let primary_changed = match (&prev_primary, &next_primary) {
+            (Some(a), Some(b)) => !windows_path_equal(a, b),
+            (None, None) => false,
+            _ => true,
+        };
         self.items = items;
         self.folder_summary_title = folder_summary_title.to_owned();
         self.folder_item_count = folder_item_count;
@@ -254,11 +261,13 @@ impl ExplorerInspectorPane {
         self.folder_summary_total_bytes_known = folder_summary_total_bytes_known;
         self.folder_summary_path = folder_summary_path.to_owned();
         self.folder_agg_known = false;
-        self.preview_result = None;
-        self.preview_bitmap = None;
-        self.preview_bitmap_generation = 0;
+        if primary_changed || self.items.len() != 1 {
+            self.preview_result = None;
+            self.preview_bitmap = None;
+            self.preview_bitmap_generation = 0;
+            self.preview_scroll_y = 0.0;
+        }
         self.details_scroll_y = 0.0;
-        self.preview_scroll_y = 0.0;
         self.hovered_body_idx = None;
     }
 
@@ -1158,6 +1167,41 @@ impl ExplorerInspectorPane {
                 theme.text_secondary,
             );
             self.preview_content_height = 80.0;
+            return;
+        }
+
+        if self.items.len() > 1 {
+            draw_clipped(
+                ctx,
+                renderer,
+                &body_fmt,
+                "Select a single file to preview.",
+                RectF::new(left, y, right, y + 48.0),
+                theme.text_secondary,
+            );
+            self.preview_content_height = 80.0;
+            return;
+        }
+
+        if self.items[0].is_directory {
+            draw_clipped(
+                ctx,
+                renderer,
+                &title_fmt,
+                &self.items[0].name,
+                RectF::new(left, y, right, y + 26.0),
+                theme.text,
+            );
+            y += 30.0;
+            draw_clipped(
+                ctx,
+                renderer,
+                &body_fmt,
+                "Preview not available for folders.",
+                RectF::new(left, y, right, y + 40.0),
+                theme.text_secondary,
+            );
+            self.preview_content_height = (y + 48.0 - base_y).max(0.0);
             return;
         }
 

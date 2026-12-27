@@ -174,6 +174,7 @@ struct SearchCoordinatorState {
     next_job_seq: u64,
     queue: VecDeque<QueuedSearchJob>,
     latest_job_by_client: HashMap<u64, (u64, u64)>,
+    active_jobs: HashSet<u64>,
     cancelled_jobs: HashSet<u64>,
 }
 
@@ -193,6 +194,7 @@ impl SearchCoordinator {
                 next_job_seq: 1,
                 queue: VecDeque::new(),
                 latest_job_by_client: HashMap::new(),
+                active_jobs: HashSet::new(),
                 cancelled_jobs: HashSet::new(),
             }),
             cv: Condvar::new(),
@@ -206,6 +208,7 @@ impl SearchCoordinator {
             let mut guard = self.state.lock();
             guard.stopping = false;
             guard.queue.clear();
+            guard.active_jobs.clear();
             guard.cancelled_jobs.clear();
             guard.latest_job_by_client.clear();
         }
@@ -252,7 +255,9 @@ impl SearchCoordinator {
             return Err((request_id, IndexedSearchStatus::Unavailable));
         }
 
-        if let Some((_, prev_seq)) = guard.latest_job_by_client.get(&client_id).copied() {
+        if let Some((_, prev_seq)) = guard.latest_job_by_client.get(&client_id).copied()
+            && guard.active_jobs.contains(&prev_seq)
+        {
             guard.cancelled_jobs.insert(prev_seq);
         }
         guard.queue.retain(|j| j.client_id != client_id);
@@ -279,22 +284,31 @@ impl SearchCoordinator {
 
     fn cancel(&self, client_id: u64, request_id: u64) {
         let mut guard = self.state.lock();
-        if let Some(&(latest_req, latest_seq)) = guard.latest_job_by_client.get(&client_id)
-            && latest_req == request_id
-        {
-            guard.cancelled_jobs.insert(latest_seq);
-        }
+        let before_len = guard.queue.len();
         guard
             .queue
             .retain(|j| !(j.client_id == client_id && j.request_id == request_id));
+        let removed_from_queue = guard.queue.len() < before_len;
+
+        if let Some(&(latest_req, latest_seq)) = guard.latest_job_by_client.get(&client_id)
+            && latest_req == request_id
+        {
+            if removed_from_queue {
+                guard.latest_job_by_client.remove(&client_id);
+            } else if guard.active_jobs.contains(&latest_seq) {
+                guard.cancelled_jobs.insert(latest_seq);
+            }
+        }
     }
 
     fn remove_client(&self, client_id: u64) {
         let mut guard = self.state.lock();
-        if let Some((_, latest_seq)) = guard.latest_job_by_client.remove(&client_id) {
+        guard.queue.retain(|j| j.client_id != client_id);
+        if let Some((_, latest_seq)) = guard.latest_job_by_client.remove(&client_id)
+            && guard.active_jobs.contains(&latest_seq)
+        {
             guard.cancelled_jobs.insert(latest_seq);
         }
-        guard.queue.retain(|j| j.client_id != client_id);
     }
 
     fn is_job_cancelled(&self, client_id: u64, job_seq: u64) -> bool {
@@ -309,6 +323,7 @@ impl SearchCoordinator {
 
     fn finish_job(&self, job_seq: u64) {
         let mut guard = self.state.lock();
+        guard.active_jobs.remove(&job_seq);
         guard.cancelled_jobs.remove(&job_seq);
         guard.active_count = guard.active_count.saturating_sub(1);
         if guard.active_count == 0 {
@@ -1172,6 +1187,7 @@ impl UiServer {
                 let Some(job) = guard.queue.pop_front() else {
                     continue;
                 };
+                guard.active_jobs.insert(job.job_seq);
                 guard.active_count += 1;
                 job
             };

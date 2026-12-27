@@ -27,20 +27,64 @@ use ff_ui_core::commands::{
 use ff_ui_win32::guards::{GlobalLockGuard, OleInitGuard, OwnedHwnd};
 use ff_ui_win32::util::{from_wide, to_wide_null};
 use parking_lot::Mutex;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINTL, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINTL, WAIT_ABANDONED, WAIT_OBJECT_0, WPARAM,
+};
 use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, TYMED_HGLOBAL};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{
     DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE, IDropTarget, ReleaseStgMedium,
 };
+use windows::Win32::System::Threading::{
+    CreateMutexW, INFINITE, ReleaseMutex, WaitForSingleObject,
+};
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, WINDOW_EX_STYLE,
-    WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    CreateWindowExW, DefWindowProcW, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SW_SHOW,
+    SetForegroundWindow, ShowWindow, WINDOW_EX_STYLE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 use windows_core::{HRESULT, IUnknown_Vtbl, Interface, PCWSTR};
 
 const K_MK_CONTROL: u32 = 0x0008;
+
+static PROCESS_WINDOW_GUARD: Mutex<()> = Mutex::new(());
+
+struct CrossProcessWindowGuard {
+    named_mutex: HANDLE,
+    _process_guard: parking_lot::MutexGuard<'static, ()>,
+}
+
+impl Drop for CrossProcessWindowGuard {
+    fn drop(&mut self) {
+        if !self.named_mutex.is_invalid() && !self.named_mutex.0.is_null() {
+            // SAFETY: `self.named_mutex` was acquired by `WaitForSingleObject` on this thread.
+            unsafe {
+                let _ = ReleaseMutex(self.named_mutex);
+                let _ = CloseHandle(self.named_mutex);
+            }
+        }
+    }
+}
+
+fn acquire_ui_test_window_guard() -> CrossProcessWindowGuard {
+    let process_guard = PROCESS_WINDOW_GUARD.lock();
+    let name_w = to_wide_null(r"Local\FastFiles.UiTestWindowGuard");
+    // SAFETY: Creating/opening cross-process named Win32 mutex and waiting for exclusive ownership.
+    let named_mutex = unsafe {
+        let h = CreateMutexW(None, false, PCWSTR(name_w.as_ptr())).expect("CreateMutexW");
+        let wait_res = WaitForSingleObject(h, INFINITE);
+        assert!(
+            wait_res == WAIT_OBJECT_0 || wait_res == WAIT_ABANDONED,
+            "WaitForSingleObject failed: {:?}",
+            wait_res
+        );
+        h
+    };
+    CrossProcessWindowGuard {
+        named_mutex,
+        _process_guard: process_guard,
+    }
+}
 
 #[repr(C)]
 struct RawDropTargetVtbl {
@@ -130,6 +174,7 @@ fn pump_thread_messages() {
 
 #[test]
 fn ole_drag_drop_com_data_object_and_drop_target_round_trip() {
+    let _win_guard = acquire_ui_test_window_guard();
     let _ole = OleInitGuard::new().expect("OleInitialize");
 
     let paths = vec![
@@ -267,7 +312,15 @@ fn ole_drag_drop_com_data_object_and_drop_target_round_trip() {
 
 #[test]
 fn shortcut_map_and_command_palette_lifecycle() {
+    let _win_guard = acquire_ui_test_window_guard();
     let owner = create_hidden_owner_window();
+    // SAFETY: Showing & activating owner before `CommandPalette::show()` prevents Windows from
+    // rejecting popup activation or firing immediate `WM_ACTIVATE(WA_INACTIVE)`.
+    unsafe {
+        let _ = ShowWindow(owner.as_raw(), SW_SHOW);
+        let _ = SetForegroundWindow(owner.as_raw());
+    }
+    pump_thread_messages();
 
     let executed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let exec_cb = Arc::clone(&executed);
@@ -412,6 +465,7 @@ impl EngineControlBridge for MockEngineBridge {
 
 #[test]
 fn settings_dialog_lifecycle_with_mock_engine_bridge() {
+    let _win_guard = acquire_ui_test_window_guard();
     let owner = create_hidden_owner_window();
     let bridge = Arc::new(MockEngineBridge {
         reloaded: AtomicBool::new(false),

@@ -960,12 +960,31 @@ impl ExplorerChrome {
         }
     }
 
+    const fn caption_rects_from_tab_bar(tab_bar: RectF) -> (RectF, RectF, RectF) {
+        let right = tab_bar.right;
+        let top = tab_bar.top;
+        let bottom = tab_bar.bottom;
+        let close_r = RectF::new(right - K_CAPTION_BUTTON_WIDTH, top, right, bottom);
+        let max_r = RectF::new(
+            close_r.left - K_CAPTION_BUTTON_WIDTH,
+            top,
+            close_r.left,
+            bottom,
+        );
+        let min_r = RectF::new(max_r.left - K_CAPTION_BUTTON_WIDTH, top, max_r.left, bottom);
+        (close_r, max_r, min_r)
+    }
+
     pub fn update_layout(&mut self, rects: &ExplorerShellRects, dpi_scale: f32) {
         self.last_rects = *rects;
         self.dpi_scale = if dpi_scale > 0.0 { dpi_scale } else { 1.0 };
         if (self.edit_font_dpi_scale - self.dpi_scale).abs() > 0.01 {
             self.recreate_edit_font();
         }
+        let (close_r, max_r, min_r) = Self::caption_rects_from_tab_bar(rects.tab_bar);
+        self.caption_close_rect = close_r;
+        self.caption_max_rect = max_r;
+        self.caption_min_rect = min_r;
         self.update_nav_bar_geometry(rects.nav_bar);
         self.update_command_bar_geometry(rects.command_bar);
         self.layout_breadcrumbs();
@@ -984,12 +1003,11 @@ impl ExplorerChrome {
         if !rects.tab_bar.contains(x_dip, y_dip) {
             return hit_test::HTCLIENT;
         }
-        if self.caption_max_rect.contains(x_dip, y_dip) {
+        let (close_r, max_r, min_r) = Self::caption_rects_from_tab_bar(rects.tab_bar);
+        if max_r.contains(x_dip, y_dip) {
             return hit_test::HTMAXBUTTON;
         }
-        if self.caption_min_rect.contains(x_dip, y_dip)
-            || self.caption_close_rect.contains(x_dip, y_dip)
-        {
+        if min_r.contains(x_dip, y_dip) || close_r.contains(x_dip, y_dip) {
             return hit_test::HTCLIENT;
         }
         let tab_top = if maximized { 2.0 } else { 8.0 };
@@ -1825,23 +1843,12 @@ impl ExplorerChrome {
         tabs: &[ExplorerTabInfo],
         maximized: bool,
     ) {
-        let right = tab_bar_rect.right;
         let top = tab_bar_rect.top;
         let bottom = tab_bar_rect.bottom;
-
-        self.caption_close_rect = RectF::new(right - K_CAPTION_BUTTON_WIDTH, top, right, bottom);
-        self.caption_max_rect = RectF::new(
-            self.caption_close_rect.left - K_CAPTION_BUTTON_WIDTH,
-            top,
-            self.caption_close_rect.left,
-            bottom,
-        );
-        self.caption_min_rect = RectF::new(
-            self.caption_max_rect.left - K_CAPTION_BUTTON_WIDTH,
-            top,
-            self.caption_max_rect.left,
-            bottom,
-        );
+        let (close_r, max_r, min_r) = Self::caption_rects_from_tab_bar(tab_bar_rect);
+        self.caption_close_rect = close_r;
+        self.caption_max_rect = max_r;
+        self.caption_min_rect = min_r;
 
         let tab_top = top + if maximized { 2.0 } else { 8.0 };
         let avail_for_tabs = (self.caption_min_rect.left

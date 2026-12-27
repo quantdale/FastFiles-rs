@@ -35,8 +35,8 @@ use windows_sys::Win32::System::LibraryLoader::{
     LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-    WaitForSingleObject,
+    GetCurrentProcess, GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, TerminateProcess, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_MESSAGE,
@@ -711,7 +711,10 @@ fn main() {
                     if !in_close.load(Ordering::Acquire) {
                         pipe_wd.try_emergency_close();
                     }
-                    std::process::exit(0);
+                    // SAFETY: Force-terminates wedged process after bounded 10s teardown watchdog.
+                    unsafe {
+                        let _ = TerminateProcess(GetCurrentProcess(), 0);
+                    }
                 }
             });
     }
