@@ -142,6 +142,16 @@ impl SnapshotPublisher {
     }
 
     #[must_use]
+    pub fn current_generation_and_section_prefix(&self) -> (u64, String) {
+        let state = self.state.lock();
+        let generation = self.generation.load(Ordering::Acquire);
+        if state.section_prefix.is_empty() || generation == 0 {
+            return (generation, String::new());
+        }
+        (generation, state.section_prefix.clone())
+    }
+
+    #[must_use]
     pub fn current_generation_and_section_name(&self) -> (u64, String) {
         let state = self.state.lock();
         let generation = self.generation.load(Ordering::Acquire);

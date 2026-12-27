@@ -1472,13 +1472,18 @@ fn smoke_uiserver_degraded_e2e_subscribe_browse_watcher_aggregate_search_cancel_
     );
     let ack = SubscribeAckPayload::decode(&ack_frame.payload).expect("SubscribeAck decode");
     assert_ne!(ack.generation_id, 0);
-    let section_prefix = String::from_utf16_lossy(&ack.section_name);
-    // `SubscribeAckPayload::section_name` is `<prefix>.<gen_id>`; strip the trailing `.<gen>`
-    // just like `UiServer` publishes `<prefix>.{guid}.<gen>`.
-    let base_prefix = section_prefix
-        .rsplit_once('.')
-        .map_or(section_prefix.as_str(), |(p, _)| p)
-        .to_owned();
+    // `SubscribeAckPayload::section_name` is the bare section prefix (`<prefix>.{guid}`)
+    // without a trailing `.<gen>` suffix; clients map `{section_name}.{generation_id}`.
+    let base_prefix = String::from_utf16_lossy(&ack.section_name);
+    assert!(
+        read_mapped_snapshot_section(
+            &format!("{base_prefix}.{}", ack.generation_id),
+            ack.generation_id,
+        )
+        .is_some(),
+        "SubscribeAck prefix `{base_prefix}` must open generation {}",
+        ack.generation_id
+    );
 
     // 2) RequestDirectory -> NewGeneration -> parse mapped snapshot
     let req_dir = RequestDirectoryPayload {

@@ -878,11 +878,16 @@ fn r5_uiserver_not_found_or_access_denied_clears_stale_success_snapshot_entries(
         UiMessageType::SubscribeAck.to_u16()
     );
     let ack = SubscribeAckPayload::decode(&ack_frame.payload).expect("SubscribeAck decode");
-    let section_str = String::from_utf16_lossy(&ack.section_name);
-    let base_prefix = section_str
-        .rsplit_once('.')
-        .map_or(section_str.as_str(), |(p, _)| p)
-        .to_owned();
+    let base_prefix = String::from_utf16_lossy(&ack.section_name);
+    assert!(
+        read_mapped_snapshot_section(
+            &format!("{base_prefix}.{}", ack.generation_id),
+            ack.generation_id,
+        )
+        .is_some(),
+        "SubscribeAck section prefix `{base_prefix}` must open initial generation {}",
+        ack.generation_id
+    );
 
     // 1) Initial RequestDirectory succeeds and populates snapshot with stale_file.txt.
     let req_dir = RequestDirectoryPayload {

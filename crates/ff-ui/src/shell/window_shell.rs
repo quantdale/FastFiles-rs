@@ -63,7 +63,8 @@ use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, POINTL
 use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
 use windows::Win32::Graphics::Direct2D::{ID2D1Brush, ID2D1DeviceContext};
 use windows::Win32::Graphics::Gdi::{
-    COLOR_WINDOW, ClientToScreen, InvalidateRect, ScreenToClient, ValidateRect,
+    BLACK_BRUSH, BeginPaint, COLOR_WINDOW, ClientToScreen, EndPaint, FillRect, GetStockObject,
+    HBRUSH, HDC, InvalidateRect, PAINTSTRUCT, ScreenToClient,
 };
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN};
 use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
@@ -89,15 +90,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetCursorPos, GetWindowLongPtrW, IDC_ARROW, IsWindow, IsZoomed, KillTimer,
     LoadCursorW, LoadIconW, MF_SEPARATOR, MF_STRING, PostMessageW, PostQuitMessage,
     RegisterClassExW, SHOW_WINDOW_CMD, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
-    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu,
-    WINDOW_EX_STYLE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE,
-    WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETOBJECT, WM_KEYDOWN,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
-    WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE,
-    WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW,
-    WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu, WINDOW_EX_STYLE, WM_ACTIVATE, WM_APP, WM_CHAR,
+    WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_GETOBJECT, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST,
+    WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WM_THEMECHANGED,
+    WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
 };
 use windows_core::{Interface, PCWSTR};
 
@@ -606,8 +607,18 @@ impl WindowShell {
             return None;
         }
 
-        // SAFETY: Show the newly created window cleanly with caller's `SW_*` flag.
+        // SAFETY: Force WM_NCCALCSIZE recalculation before showing so the custom title bar
+        // replaces the standard Win32 caption immediately, then show with caller's `SW_*` flag.
         unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
             let _ = ShowWindow(hwnd, SHOW_WINDOW_CMD(n_cmd_show));
         }
         Some(hwnd)
@@ -1949,6 +1960,19 @@ impl WindowShell {
         self.request_repaint();
     }
 
+    fn refresh_pane_from_snapshot(&mut self, pane_idx: usize, path: &str) {
+        let norm = normalize_folder_path(path);
+        if norm.is_empty() || self.panes[pane_idx].search_state.active {
+            return;
+        }
+        let show_hidden = self.settings.show_hidden_files;
+        if let Some(snap) = self.engine.read_snapshot_cached()
+            && let Some(dir) = snap.find_directory(&norm)
+        {
+            self.apply_snapshot_directory(pane_idx, &norm, dir, false, show_hidden);
+        }
+    }
+
     fn load_directory_into_pane(&mut self, pane_idx: usize, path: &str) {
         let norm = normalize_folder_path(path);
         if norm.is_empty() {
@@ -3176,24 +3200,51 @@ impl WindowShell {
             ctx.Clear(Some(&clear_color));
         }
 
-        if let Some(sb) = self.renderer.solid_brush(to_d2d_color(theme.mica_plate))
-            && let Ok(br) = sb.cast::<ID2D1Brush>()
+        // Step 2: Paint main content layer backdrop (Rung 2) so active view is crisp and legible.
+        let content_bg = if self.renderer.mica_active() && !system_high_contrast() {
+            to_d2d_color(theme.content_layer)
+        } else {
+            to_d2d_color(theme.content_layer_opaque)
+        };
+        if self.current_rects.content.width() > 0.0
+            && self.current_rects.content.height() > 0.0
+            && let Some(cb) = self.renderer.solid_brush(content_bg)
+            && let Ok(br) = cb.cast::<ID2D1Brush>()
         {
-            // SAFETY: Drawing translucent sidebar plate.
+            // SAFETY: Drawing content layer surface fill.
             unsafe {
-                ctx.FillRectangle(&to_d2d_rect(self.current_rects.sidebar), &br);
+                ctx.FillRectangle(&to_d2d_rect(self.current_rects.content), &br);
             }
         }
 
         let mut icon_cache = self.icon_cache.take();
         let mut thumb_cache = self.thumbnail_cache.take();
-        self.sidebar.render(
-            &ctx,
-            &mut self.renderer,
-            &theme,
-            self.current_rects.sidebar,
-            icon_cache.as_mut(),
-        );
+        // Step 3: Left Navigation Sidebar (directly over translucent Mica Alt) + right hairline divider.
+        if self.current_rects.sidebar.width() > 0.0 {
+            self.sidebar.render(
+                &ctx,
+                &mut self.renderer,
+                &theme,
+                self.current_rects.sidebar,
+                icon_cache.as_mut(),
+            );
+            if let Some(div) = self
+                .renderer
+                .solid_brush(to_d2d_color(theme.divider_subtle))
+                && let Ok(br) = div.cast::<ID2D1Brush>()
+            {
+                let sb_div = D2D_RECT_F {
+                    left: self.current_rects.sidebar.right - 1.0,
+                    top: self.current_rects.sidebar.top,
+                    right: self.current_rects.sidebar.right,
+                    bottom: self.current_rects.sidebar.bottom,
+                };
+                // SAFETY: Drawing sidebar right-edge hairline divider.
+                unsafe {
+                    ctx.FillRectangle(&sb_div, &br);
+                }
+            }
+        }
 
         match view_kind {
             ExplorerViewKind::Home => {
@@ -4241,7 +4292,18 @@ impl WindowShell {
                 }
                 out.lresult
             }
-            WM_ERASEBKGND => LRESULT(1),
+            WM_ERASEBKGND => {
+                if self.renderer.mica_active() && !system_high_contrast() && wparam.0 != 0 {
+                    let mut rc = RECT::default();
+                    // SAFETY: Painting GDI redirection surface black (alpha=0) for DWM Mica Alt.
+                    unsafe {
+                        let _ = GetClientRect(hwnd, &mut rc);
+                        let brush = HBRUSH(GetStockObject(BLACK_BRUSH).0);
+                        let _ = FillRect(HDC(wparam.0 as *mut c_void), &rc, brush);
+                    }
+                }
+                LRESULT(1)
+            }
             WM_SIZE => {
                 let px_w = (lparam.0 as usize & 0xFFFF) as u32;
                 let px_h = ((lparam.0 as usize >> 16) & 0xFFFF) as u32;
@@ -4306,10 +4368,16 @@ impl WindowShell {
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
             WM_PAINT => {
-                self.render_frame();
-                // SAFETY: Validating updated client area after DirectComposition commit.
+                let mut ps = PAINTSTRUCT::default();
+                // SAFETY: Painting GDI redirection surface black for Mica Alt and committing DirectComposition frame.
                 unsafe {
-                    let _ = ValidateRect(Some(hwnd), None);
+                    let hdc = BeginPaint(hwnd, &mut ps);
+                    if self.renderer.mica_active() && !system_high_contrast() && !hdc.0.is_null() {
+                        let brush = HBRUSH(GetStockObject(BLACK_BRUSH).0);
+                        let _ = FillRect(hdc, &ps.rcPaint, brush);
+                    }
+                    self.render_frame();
+                    let _ = EndPaint(hwnd, &ps);
                 }
                 LRESULT(0)
             }
@@ -4890,10 +4958,16 @@ impl WindowShell {
                 LRESULT(0)
             }
             K_WM_APP_ENGINE_SNAPSHOT_CHANGED => {
-                let pane_idx = self.workspace.active_pane_index().min(1);
-                let loc = location_of(self.workspace.active_context());
-                if location_to_view_kind(&loc) == ExplorerViewKind::Folder {
-                    self.load_directory_into_pane(pane_idx, loc.path());
+                let split_active = self.workspace.is_dual_pane();
+                let pane_count = if split_active { 2 } else { 1 };
+                for idx in 0..pane_count {
+                    let Some(ctx) = self.workspace.pane_context(idx) else {
+                        continue;
+                    };
+                    let loc = location_of(ctx);
+                    if location_to_view_kind(&loc) == ExplorerViewKind::Folder {
+                        self.refresh_pane_from_snapshot(idx, loc.path());
+                    }
                 }
                 self.request_repaint();
                 LRESULT(0)

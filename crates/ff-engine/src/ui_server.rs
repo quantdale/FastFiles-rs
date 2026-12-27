@@ -802,16 +802,19 @@ impl UiServer {
     ) {
         match msg_type {
             UiMessageType::Subscribe => {
+                let (generation_id, section_prefix) = self
+                    .snapshot_publisher
+                    .current_generation_and_section_prefix();
+                if section_prefix.is_empty() || generation_id == 0 {
+                    return;
+                }
                 {
                     let mut guard = client.outbound_mutex.lock();
                     guard.subscribed = true;
                 }
-                let (generation_id, section_name) = self
-                    .snapshot_publisher
-                    .current_generation_and_section_name();
                 let ack = SubscribeAckPayload {
                     generation_id,
-                    section_name: section_name.encode_utf16().collect(),
+                    section_name: section_prefix.encode_utf16().collect(),
                 };
                 if let Some(encoded) = ack.encode() {
                     client.enqueue_discrete(UiMessageType::SubscribeAck, encoded);
