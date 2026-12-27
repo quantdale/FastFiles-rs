@@ -145,22 +145,13 @@ impl IconCache {
     }
 
     /// Returns the cached `ID2D1Bitmap1` or converts a worker-resolved `HICON` on the UI thread.
+    /// Uses cached `dpi_scale` (refreshed on `new()` and `flush()` / `WM_DPICHANGED`) to avoid
+    /// per-call `GetDpiForWindow` syscalls during painting.
     pub fn get(&mut self, ctx: &ID2D1DeviceContext, raw_key: &str) -> Option<ID2D1Bitmap1> {
         let key = normalize_cache_key(raw_key);
-        let owner_hwnd = HWND(self.owner as *mut core::ffi::c_void);
-        let scale = dpi_scale_for_window(owner_hwnd);
 
         {
             let mut guard = self.state.0.lock();
-            let target_dip = get_ui_density(guard.density_profile).icon_size;
-            if (guard.dpi_scale - scale).abs() > f32::EPSILON
-                || (guard.icon_size_dip - target_dip).abs() > f32::EPSILON
-            {
-                guard.bitmaps.clear();
-                guard.lru.clear();
-                guard.dpi_scale = scale;
-                guard.icon_size_dip = target_dip;
-            }
             if let Some(bmp) = guard.bitmaps.get(&key).cloned() {
                 guard.lru.touch(&key);
                 return Some(bmp);
@@ -205,12 +196,11 @@ impl IconCache {
         key: &str,
         icon: OwnedHicon,
     ) -> Option<ID2D1Bitmap1> {
-        let owner_hwnd = HWND(self.owner as *mut core::ffi::c_void);
-        let icon_dip = {
+        let (icon_dip, dpi_scale) = {
             let guard = self.state.0.lock();
-            get_ui_density(guard.density_profile).icon_size
+            (guard.icon_size_dip, guard.dpi_scale)
         };
-        let target_px = ((icon_dip * dpi_scale_for_window(owner_hwnd)) + 0.5).max(1.0) as u32;
+        let target_px = ((icon_dip * dpi_scale) + 0.5).max(1.0) as u32;
         let wic = self.ensure_wic_factory()?.clone();
 
         // SAFETY: Converting `icon` to a 32bppPBGRA WIC bitmap and uploading to Direct2D.

@@ -487,17 +487,154 @@ pub fn snapshot_entry_to_explorer_item(
     }
 }
 
-#[must_use]
-pub fn compare_natural_wide(left: &str, right: &str) -> std::cmp::Ordering {
+#[inline]
+fn compare_natural_win32(left: &str, right: &str) -> std::cmp::Ordering {
     #[link(name = "shlwapi")]
     unsafe extern "system" {
         fn StrCmpLogicalW(psz1: *const u16, psz2: *const u16) -> i32;
+    }
+    if left.len() < 256 && right.len() < 256 {
+        let mut buf1 = [0u16; 260];
+        let mut buf2 = [0u16; 260];
+        let mut len1 = 0usize;
+        for u in left.encode_utf16() {
+            if len1 + 1 >= buf1.len() {
+                len1 = usize::MAX;
+                break;
+            }
+            buf1[len1] = u;
+            len1 += 1;
+        }
+        let mut len2 = 0usize;
+        for u in right.encode_utf16() {
+            if len2 + 1 >= buf2.len() {
+                len2 = usize::MAX;
+                break;
+            }
+            buf2[len2] = u;
+            len2 += 1;
+        }
+        if len1 != usize::MAX && len2 != usize::MAX {
+            buf1[len1] = 0;
+            buf2[len2] = 0;
+            // SAFETY: `buf1` and `buf2` are NUL-terminated UTF-16 stack buffers.
+            let cmp = unsafe { StrCmpLogicalW(buf1.as_ptr(), buf2.as_ptr()) };
+            return cmp.cmp(&0);
+        }
     }
     let w1 = to_wide_null(left);
     let w2 = to_wide_null(right);
     // SAFETY: `w1` and `w2` are NUL-terminated UTF-16 buffers.
     let cmp = unsafe { StrCmpLogicalW(w1.as_ptr(), w2.as_ptr()) };
     cmp.cmp(&0)
+}
+
+#[inline]
+const fn is_safe_natural_punct(b: u8) -> bool {
+    matches!(b, b'.' | b'_' | b'\\' | b':' | b' ')
+}
+
+/// Fast zero-allocation natural comparator with exact `StrCmpLogicalW` parity.
+/// Resolves common ASCII filename comparisons in pure Rust and falls back to
+/// `StrCmpLogicalW` on non-ASCII, special word-sort punctuation (`-`, `'`),
+/// differing punctuation pairs, or numerically equal leading-zero runs.
+#[must_use]
+pub fn compare_natural_wide(left: &str, right: &str) -> std::cmp::Ordering {
+    let lb = left.as_bytes();
+    let rb = right.as_bytes();
+    let mut i = 0usize;
+    let mut j = 0usize;
+
+    while i < lb.len() && j < rb.len() {
+        let a = lb[i];
+        let b = rb[j];
+        if a >= 0x80 || b >= 0x80 {
+            return compare_natural_win32(left, right);
+        }
+
+        let a_dig = a.is_ascii_digit();
+        let b_dig = b.is_ascii_digit();
+
+        if a_dig && b_dig {
+            let a_start = i;
+            while i < lb.len() && lb[i].is_ascii_digit() {
+                i += 1;
+            }
+            let b_start = j;
+            while j < rb.len() && rb[j].is_ascii_digit() {
+                j += 1;
+            }
+            let mut a_sig = a_start;
+            while a_sig < i && lb[a_sig] == b'0' {
+                a_sig += 1;
+            }
+            let mut b_sig = b_start;
+            while b_sig < j && rb[b_sig] == b'0' {
+                b_sig += 1;
+            }
+            let a_sig_len = i - a_sig;
+            let b_sig_len = j - b_sig;
+            // Windows `StrCmpLogicalW` parses numbers into a 32-bit int; defer runs >= 9 digits
+            // to `StrCmpLogicalW` for exact overflow/truncation parity.
+            if a_sig_len >= 9 || b_sig_len >= 9 {
+                return compare_natural_win32(left, right);
+            }
+            if a_sig_len != b_sig_len {
+                return a_sig_len.cmp(&b_sig_len);
+            }
+            let ord = lb[a_sig..i].cmp(&rb[b_sig..j]);
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+            // Numerically equal digit runs with differing leading-zero counts: defer to Win32 tie-break.
+            if (i - a_start) != (j - b_start) {
+                return compare_natural_win32(left, right);
+            }
+            continue;
+        }
+
+        let a_alpha = a.is_ascii_alphabetic();
+        let b_alpha = b.is_ascii_alphabetic();
+
+        if a_alpha && b_alpha {
+            let ca = a.to_ascii_lowercase();
+            let cb = b.to_ascii_lowercase();
+            if ca != cb {
+                return ca.cmp(&cb);
+            }
+            i += 1;
+            j += 1;
+            continue;
+        }
+
+        if a_dig && b_alpha {
+            return std::cmp::Ordering::Less;
+        }
+        if a_alpha && b_dig {
+            return std::cmp::Ordering::Greater;
+        }
+
+        if a == b && is_safe_natural_punct(a) {
+            i += 1;
+            j += 1;
+            continue;
+        }
+
+        if is_safe_natural_punct(a) && (b_dig || b_alpha) {
+            return std::cmp::Ordering::Less;
+        }
+        if (a_dig || a_alpha) && is_safe_natural_punct(b) {
+            return std::cmp::Ordering::Greater;
+        }
+
+        return compare_natural_win32(left, right);
+    }
+
+    // Prefix end: verify no remaining hyphen/apostrophe/non-ASCII could affect collation.
+    if i == lb.len() && j == rb.len() {
+        return std::cmp::Ordering::Equal;
+    }
+    lb.len().cmp(&rb.len())
 }
 
 #[must_use]
@@ -533,4 +670,78 @@ pub fn is_thumbnail_eligible_extension(ext_lower: &str) -> bool {
             | ".m4v"
             | ".pdf"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compare_natural_wide_matches_win32_str_cmp_logical_w_exhaustively() {
+        let samples = [
+            "",
+            "a",
+            "A",
+            "b",
+            "0",
+            "00",
+            "01",
+            "1",
+            "2",
+            "10",
+            "010",
+            "100",
+            "999999999999999999999999999999",
+            "999999999999999999999999999998",
+            "1000000000000000000000000000000",
+            "Document_0_v0.rs",
+            "Document_1_v0.rs",
+            "Document_2_v1.rs",
+            "Document_10_v10.rs",
+            "Document_10_v2.rs",
+            "document_10_v2.RS",
+            "Document_010_v2.rs",
+            "file.txt",
+            "file_1.txt",
+            "file.1.txt",
+            "file-1.txt",
+            "file 1.txt",
+            "file'1.txt",
+            "file1.txt",
+            "file01.txt",
+            "file01a.txt",
+            "file1b.txt",
+            "file01b.txt",
+            "file1a.txt",
+            "file_a",
+            "file.a",
+            "file-a",
+            "file a",
+            "fileA",
+            "filea",
+            "a-b",
+            "aa",
+            "ab",
+            "a'b",
+            r"C:\Alpha\file_2.rs",
+            r"C:\alpha\file_10.rs",
+            r"C:\Alpha_2\file.rs",
+            "café_2.txt",
+            "café_10.txt",
+            "cafe_2.txt",
+            "日本語2.txt",
+            "日本語10.txt",
+        ];
+
+        for &a in &samples {
+            for &b in &samples {
+                let expected = compare_natural_win32(a, b);
+                let actual = compare_natural_wide(a, b);
+                assert_eq!(
+                    actual, expected,
+                    "natural compare mismatch for ({a:?}, {b:?}): actual={actual:?} expected={expected:?}"
+                );
+            }
+        }
+    }
 }

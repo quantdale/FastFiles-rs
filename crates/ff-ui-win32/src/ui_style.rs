@@ -1,6 +1,7 @@
 //! Win32/Direct2D/DirectWrite styling, color conversion, brush cache, and text helpers (`UiStyle.*`).
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use ff_ui_core::ui_theme::{ColorF, RectF, ui_lerp_color};
 use windows::Win32::Foundation::COLORREF;
@@ -70,9 +71,21 @@ pub const fn colorref_to_d2d(color: COLORREF) -> D2D1_COLOR_F {
     to_d2d_color(ColorF::from_colorref(color.0))
 }
 
-/// Returns `true` when Windows High Contrast mode is currently active.
+static HIGH_CONTRAST_CACHE: AtomicU8 = AtomicU8::new(0);
+
+/// Invalidates the cached [`system_high_contrast`] value (call on `WM_SETTINGCHANGE`,
+/// `WM_THEMECHANGED`, and `WM_SYSCOLORCHANGE`).
+pub fn invalidate_system_high_contrast_cache() {
+    HIGH_CONTRAST_CACHE.store(0, Ordering::Release);
+}
+
+/// Returns `true` when Windows High Contrast mode is currently active (cached across frames).
 #[must_use]
 pub fn system_high_contrast() -> bool {
+    let cached = HIGH_CONTRAST_CACHE.load(Ordering::Acquire);
+    if cached != 0 {
+        return cached == 2;
+    }
     let mut hc = HIGHCONTRASTW {
         cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32,
         ..Default::default()
@@ -87,7 +100,9 @@ pub fn system_high_contrast() -> bool {
         )
         .is_ok()
     };
-    ok && (hc.dwFlags & HCF_HIGHCONTRASTON).0 != 0
+    let active = ok && (hc.dwFlags & HCF_HIGHCONTRASTON).0 != 0;
+    HIGH_CONTRAST_CACHE.store(if active { 2 } else { 1 }, Ordering::Release);
+    active
 }
 
 /// Queries a Win32 system color and converts it to opaque `D2D1_COLOR_F`.

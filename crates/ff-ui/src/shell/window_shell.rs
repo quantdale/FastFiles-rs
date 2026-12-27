@@ -448,6 +448,8 @@ pub struct WindowShell {
     uia_advised: Arc<UiaAdvisedEvents>,
     uia_root_simple: Option<IRawElementProviderSimple>,
     uia_router: ff_ui_core::uia::UiaEventRouter,
+    uia_client_requested: bool,
+    uia_tree_dirty: bool,
 }
 
 impl WindowShell {
@@ -584,6 +586,8 @@ impl WindowShell {
             uia_advised,
             uia_root_simple: None,
             uia_router,
+            uia_client_requested: false,
+            uia_tree_dirty: false,
         });
 
         let title = to_wide_null("FastFiles");
@@ -2020,7 +2024,7 @@ impl WindowShell {
         self.scanner.start_scan(
             &target,
             Some(Box::new(move |files, folders, bytes, tree| {
-                let done = tree.is_some();
+                let done = tree.as_ref().is_some_and(|t| t.scan_complete);
                 let payload = Box::into_raw(Box::new(StorageScanUpdate {
                     scan_id,
                     scope_key: scope_key.clone(),
@@ -3264,6 +3268,19 @@ impl WindowShell {
         }
     }
 
+    fn has_active_selection(&self) -> bool {
+        let loc = location_of(self.workspace.active_context());
+        match location_to_view_kind(&loc) {
+            ExplorerViewKind::Home => !self.home_view.selected_path().is_empty(),
+            ExplorerViewKind::ThisPc => !self.this_pc_view.selected_path().is_empty(),
+            ExplorerViewKind::Gallery => !self.gallery_view.selected_path().is_empty(),
+            _ => {
+                let pane_idx = self.workspace.active_pane_index().min(1);
+                self.panes[pane_idx].file_list.selected_count() > 0
+            }
+        }
+    }
+
     fn active_selected_paths(&self) -> Vec<String> {
         let loc = location_of(self.workspace.active_context());
         match location_to_view_kind(&loc) {
@@ -3641,7 +3658,7 @@ impl WindowShell {
         let can_back = self.workspace.can_go_back();
         let can_fwd = self.workspace.can_go_forward();
         let can_up = parent_navigation_path(loc.path()).is_some() || !loc.is_home();
-        let has_sel = !self.active_selected_paths().is_empty();
+        let has_sel = self.has_active_selection();
         let can_paste = QuickActions::has_files_on_clipboard(self.hwnd);
         let split_active = self.workspace.is_dual_pane();
 
@@ -4717,11 +4734,18 @@ impl WindowShell {
 
     fn handle_message(&mut self, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if msg == WM_GETOBJECT
-            && let Some(root) = self.uia_root_simple.as_ref()
-            && let Some(res) =
-                handle_wm_getobject(hwnd, msg, wparam, lparam, &self.uia_owner_state, root)
+            && let Some(root) = self.uia_root_simple.clone()
         {
-            return res;
+            if !self.uia_client_requested || self.uia_tree_dirty {
+                self.uia_client_requested = true;
+                self.uia_tree_dirty = false;
+                self.refresh_uia_tree();
+            }
+            if let Some(res) =
+                handle_wm_getobject(hwnd, msg, wparam, lparam, &self.uia_owner_state, &root)
+            {
+                return res;
+            }
         }
 
         match msg {
@@ -4798,7 +4822,12 @@ impl WindowShell {
                 if px_w > 0 && px_h > 0 {
                     self.renderer.resize(px_w, px_h);
                     self.recompute_layout();
-                    self.refresh_uia_tree();
+                    if self.uia_client_requested {
+                        self.uia_tree_dirty = false;
+                        self.refresh_uia_tree();
+                    } else {
+                        self.uia_tree_dirty = true;
+                    }
                     self.request_repaint();
                 }
                 LRESULT(0)
@@ -4838,6 +4867,7 @@ impl WindowShell {
                 LRESULT(0)
             }
             WM_THEMECHANGED | WM_SETTINGCHANGE | WM_SYSCOLORCHANGE => {
+                ff_ui_win32::ui_style::invalidate_system_high_contrast_cache();
                 self.apply_settings_to_views();
                 self.request_repaint();
                 LRESULT(0)
@@ -5678,22 +5708,24 @@ impl WindowShell {
                     if update.scan_id == self.active_storage_scan_id {
                         let scope_matches = self.displayed_storage_scope == update.scope_key;
                         if let Some(tree) = update.tree {
+                            let is_final = !update.scanning;
                             self.storage_tree_cache
                                 .insert(update.scope_key.clone(), Arc::clone(&tree));
-                            if self.active_storage_scan_scope.as_deref()
-                                == Some(update.scope_key.as_str())
+                            if is_final
+                                && self.active_storage_scan_scope.as_deref()
+                                    == Some(update.scope_key.as_str())
                             {
                                 self.active_storage_scan_scope = None;
                             }
                             if scope_matches {
                                 self.disk_map.set_scan_progress(
-                                    false,
+                                    update.scanning,
                                     update.files,
                                     update.folders,
                                     update.bytes,
                                 );
                                 self.storage_analysis.set_scan_progress(
-                                    false,
+                                    update.scanning,
                                     update.files,
                                     update.folders,
                                     update.bytes,
@@ -6072,6 +6104,10 @@ mod tests {
             let mut h5 = 0u32;
             for paint in 0..25 {
                 if paint == 5 {
+                    // Allow one-time background EngineClient/IconCache/DXGI startup handles to settle
+                    // now that steady-state WM_PAINT runs faster than async threadpool initialization.
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                    pump_pending_messages();
                     h5 = current_handle_count();
                 }
                 // SAFETY: Triggering full `WM_PAINT` (`render_frame`) on live `WindowShell`.

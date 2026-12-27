@@ -527,6 +527,44 @@ impl FileListView {
     }
 
     pub fn sort_items(items: &mut [ExplorerFileItem], field: ExplorerSortField, ascending: bool) {
+        if items.len() <= 1 {
+            return;
+        }
+        // For larger lists, sort compact keys + indices so O(N log N) never moves 200+ byte
+        // `ExplorerFileItem` structs, then apply the permutation in-place in O(N) swaps.
+        if items.len() >= 128
+            && matches!(
+                field,
+                ExplorerSortField::Name | ExplorerSortField::Relevance | ExplorerSortField::Path
+            )
+        {
+            let mut order: Vec<u32> = {
+                let mut keys: Vec<(bool, &str, u32)> = items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, it)| {
+                        let s = if field == ExplorerSortField::Path {
+                            it.full_path.as_str()
+                        } else {
+                            it.name.as_str()
+                        };
+                        (it.is_directory, s, i as u32)
+                    })
+                    .collect();
+                keys.sort_unstable_by(|a, b| {
+                    let dir_cmp = b.0.cmp(&a.0);
+                    if dir_cmp != std::cmp::Ordering::Equal {
+                        return dir_cmp;
+                    }
+                    let ord = super::helpers::compare_natural_wide(a.1, b.1);
+                    let directed = if ascending { ord } else { ord.reverse() };
+                    directed.then_with(|| a.2.cmp(&b.2))
+                });
+                keys.into_iter().map(|k| k.2).collect()
+            };
+            apply_permutation_in_place(items, &mut order);
+            return;
+        }
         items.sort_by(|a, b| {
             let dir_cmp = b.is_directory.cmp(&a.is_directory);
             if dir_cmp != std::cmp::Ordering::Equal {
@@ -2303,13 +2341,29 @@ impl FileListView {
     ) {
         let list_top = self.list_top(bounds);
         let rh = self.details_row_height();
+        let sb_visible = self.compute_scrollbar(bounds).visible;
+        let row_left = bounds.left + K_ROW_HORIZONTAL_INSET;
+        let row_right = (bounds.right
+            - if sb_visible {
+                K_SCROLLBAR_TRACK_WIDTH
+            } else {
+                0.0
+            }
+            - K_ROW_HORIZONTAL_INSET)
+            .max(row_left + 20.0);
         let first_idx = ((self.scroll_y / rh).floor().max(0.0)) as usize;
         let visible_rows = (((bounds.bottom - list_top) / rh).ceil().max(1.0) as usize) + 2;
         let end_idx = (first_idx + visible_rows).min(self.items.len());
 
         for idx in first_idx..end_idx {
             let item = &self.items[idx];
-            let row_rect = self.get_item_rect(idx, bounds);
+            let top = list_top + (idx as f32) * rh - self.scroll_y;
+            let row_rect = RectF::new(
+                row_left,
+                top + K_ROW_VERTICAL_INSET,
+                row_right,
+                top + rh - K_ROW_VERTICAL_INSET,
+            );
             let is_sel = self.selected.contains(&idx);
             let is_hov = self.hovered_index == Some(idx);
             let is_drop = self.drop_target_index == Some(idx);
@@ -2326,22 +2380,21 @@ impl FileListView {
                 } else {
                     theme.hover_overlay
                 };
-                if let Some(b) = renderer.solid_brush(to_d2d_color(bg)) {
-                    let brush: ID2D1Brush = b.cast().expect("solid brush");
-                    fill_rounded_rect(ctx, to_d2d_rect(row_rect), &brush, K_ROW_CORNER_RADIUS);
+                if let Some(brush) = renderer.solid_brush_base(to_d2d_color(bg)) {
+                    fill_rounded_rect(ctx, to_d2d_rect(row_rect), brush, K_ROW_CORNER_RADIUS);
                 }
             }
             if is_sel
                 && self.is_focused
-                && let Some(b) = renderer.solid_brush(to_d2d_color(theme.selection_stroke))
+                && let Some(brush) = renderer.solid_brush_base(to_d2d_color(theme.selection_stroke))
             {
-                let brush: ID2D1Brush = b.cast().expect("solid brush");
-                draw_rounded_rect(ctx, to_d2d_rect(row_rect), &brush, K_ROW_CORNER_RADIUS, 1.0);
+                draw_rounded_rect(ctx, to_d2d_rect(row_rect), brush, K_ROW_CORNER_RADIUS, 1.0);
             }
-            if is_drop && let Some(b) = renderer.solid_brush(to_d2d_color(theme.drop_target_stroke))
+            if is_drop
+                && let Some(brush) =
+                    renderer.solid_brush_base(to_d2d_color(theme.drop_target_stroke))
             {
-                let brush: ID2D1Brush = b.cast().expect("solid brush");
-                draw_rounded_rect(ctx, to_d2d_rect(row_rect), &brush, K_ROW_CORNER_RADIUS, 1.5);
+                draw_rounded_rect(ctx, to_d2d_rect(row_rect), brush, K_ROW_CORNER_RADIUS, 1.5);
             }
 
             if self.show_checkboxes && (is_sel || is_hov) {
@@ -2517,9 +2570,19 @@ impl FileListView {
         let scale = renderer.dpi_scale().max(1.0);
         let scaled_thumb_px = ((thumb_px as f32) * scale).round() as u32;
 
+        let stride_x = gm.cell_width + gm.gap_x;
         for idx in first_idx..end_idx {
             let item = &self.items[idx];
-            let cell = self.get_item_rect(idx, bounds);
+            let row = idx / gm.columns;
+            let col = idx % gm.columns;
+            let cell_x = bounds.left + gm.pad_x + (col as f32) * stride_x;
+            let cell_y = list_top + gm.pad_y + (row as f32) * stride_y - self.scroll_y;
+            let cell = RectF::new(
+                cell_x,
+                cell_y,
+                cell_x + gm.cell_width,
+                cell_y + gm.cell_height,
+            );
             let is_sel = self.selected.contains(&idx);
             let is_hov = self.hovered_index == Some(idx);
             let is_drop = self.drop_target_index == Some(idx);
@@ -2536,17 +2599,15 @@ impl FileListView {
                 } else {
                     theme.hover_overlay
                 };
-                if let Some(b) = renderer.solid_brush(to_d2d_color(bg)) {
-                    let brush: ID2D1Brush = b.cast().expect("solid brush");
-                    fill_rounded_rect(ctx, to_d2d_rect(cell), &brush, 6.0);
+                if let Some(brush) = renderer.solid_brush_base(to_d2d_color(bg)) {
+                    fill_rounded_rect(ctx, to_d2d_rect(cell), brush, 6.0);
                 }
             }
             if is_sel
                 && self.is_focused
-                && let Some(b) = renderer.solid_brush(to_d2d_color(theme.selection_stroke))
+                && let Some(brush) = renderer.solid_brush_base(to_d2d_color(theme.selection_stroke))
             {
-                let brush: ID2D1Brush = b.cast().expect("solid brush");
-                draw_rounded_rect(ctx, to_d2d_rect(cell), &brush, 6.0, 1.0);
+                draw_rounded_rect(ctx, to_d2d_rect(cell), brush, 6.0, 1.0);
             }
 
             if is_icon_grid {
@@ -2825,13 +2886,23 @@ impl FileListView {
                                 rect.bottom - 4.0,
                             );
                             if pill.width() > 1.0
-                                && let Some(b) = renderer.solid_brush(to_d2d_color(hi_col))
+                                && let Some(brush) = renderer.solid_brush_base(to_d2d_color(hi_col))
                             {
-                                let brush: ID2D1Brush = b.cast().expect("solid brush");
-                                fill_rounded_rect(ctx, to_d2d_rect(pill), &brush, 3.0);
+                                fill_rounded_rect(ctx, to_d2d_rect(pill), brush, 3.0);
                             }
                         }
                     }
+                }
+                if let Some(brush) = renderer.solid_brush_base(to_d2d_color(text_color)) {
+                    let mut origin =
+                        windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE::default().point;
+                    origin.x = rect.left;
+                    origin.y = rect.top;
+                    // SAFETY: Drawing already-shaped `IDWriteTextLayout` directly avoids a second layout pass.
+                    unsafe {
+                        ctx.DrawTextLayout(origin, &layout, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    }
+                    return;
                 }
             }
         }
@@ -2994,7 +3065,6 @@ impl FileListView {
     }
 
     fn update_marquee_selection(&mut self, bounds: RectF) {
-        let list_top = self.list_top(bounds);
         let marquee_content = RectF::new(
             self.marquee_start_x.min(self.marquee_current_x),
             self.marquee_start_content_y
@@ -3010,16 +3080,73 @@ impl FileListView {
             BTreeSet::new()
         };
 
-        for idx in 0..self.items.len() {
-            let screen_r = self.get_item_rect(idx, bounds);
-            let content_r = RectF::new(
-                screen_r.left,
-                screen_r.top - list_top + self.scroll_y,
-                screen_r.right,
-                screen_r.bottom - list_top + self.scroll_y,
-            );
-            if rects_intersect(&content_r, &marquee_content) {
-                next.insert(idx);
+        if !self.items.is_empty() && marquee_content.bottom > 0.0 {
+            if self.display_mode == FileDisplayMode::Details {
+                let rh = self.details_row_height();
+                let sb_visible = self.compute_scrollbar(bounds).visible;
+                let row_left = bounds.left + K_ROW_HORIZONTAL_INSET;
+                let row_right = (bounds.right
+                    - if sb_visible {
+                        K_SCROLLBAR_TRACK_WIDTH
+                    } else {
+                        0.0
+                    }
+                    - K_ROW_HORIZONTAL_INSET)
+                    .max(row_left + 20.0);
+
+                if marquee_content.left < row_right && marquee_content.right > row_left {
+                    let first_idx = ((marquee_content.top / rh).floor().max(0.0) as usize)
+                        .min(self.items.len());
+                    let end_idx = ((marquee_content.bottom / rh).ceil().max(0.0) as usize)
+                        .min(self.items.len());
+                    for idx in first_idx..end_idx {
+                        let content_top = (idx as f32) * rh + K_ROW_VERTICAL_INSET;
+                        let content_bottom = (idx as f32 + 1.0) * rh - K_ROW_VERTICAL_INSET;
+                        if content_top < marquee_content.bottom
+                            && content_bottom > marquee_content.top
+                        {
+                            next.insert(idx);
+                        }
+                    }
+                }
+            } else {
+                let gm = self.compute_grid_metrics(bounds);
+                let stride_x = gm.cell_width + gm.gap_x;
+                let stride_y = gm.cell_height + gm.gap_y;
+                let total_rows = self.items.len().div_ceil(gm.columns);
+                let origin_x = bounds.left + gm.pad_x;
+
+                let rel_x0 = marquee_content.left - origin_x;
+                let rel_x1 = marquee_content.right - origin_x;
+                let rel_y0 = marquee_content.top - gm.pad_y;
+                let rel_y1 = marquee_content.bottom - gm.pad_y;
+
+                if rel_x1 > 0.0 && rel_y1 > 0.0 && stride_x > 0.0 && stride_y > 0.0 {
+                    let first_col = ((rel_x0 / stride_x).floor().max(0.0) as usize).min(gm.columns);
+                    let end_col = ((rel_x1 / stride_x).ceil().max(0.0) as usize).min(gm.columns);
+                    let first_row = ((rel_y0 / stride_y).floor().max(0.0) as usize).min(total_rows);
+                    let end_row = ((rel_y1 / stride_y).ceil().max(0.0) as usize).min(total_rows);
+
+                    for row in first_row..end_row {
+                        let cy0 = gm.pad_y + (row as f32) * stride_y;
+                        let cy1 = cy0 + gm.cell_height;
+                        if cy0 >= marquee_content.bottom || cy1 <= marquee_content.top {
+                            continue;
+                        }
+                        let row_base = row * gm.columns;
+                        for col in first_col..end_col {
+                            let idx = row_base + col;
+                            if idx >= self.items.len() {
+                                break;
+                            }
+                            let cx0 = origin_x + (col as f32) * stride_x;
+                            let cx1 = cx0 + gm.cell_width;
+                            if cx0 < marquee_content.right && cx1 > marquee_content.left {
+                                next.insert(idx);
+                            }
+                        }
+                    }
+                }
             }
         }
         if next != self.selected {
@@ -3111,6 +3238,31 @@ impl Drop for FileListView {
     }
 }
 
+fn apply_permutation_in_place<T>(slice: &mut [T], order: &mut [u32]) {
+    // `order[dst] = src` means final `slice[dst]` must receive original `slice[src]`.
+    // Cycle-chase each unvisited slot using `u32::MAX` as visited sentinel.
+    for start in 0..order.len() {
+        let mut src = order[start];
+        if src == u32::MAX || src as usize == start {
+            order[start] = u32::MAX;
+            continue;
+        }
+        let mut dst = start;
+        loop {
+            order[dst] = u32::MAX;
+            let next_src = order[src as usize];
+            if next_src == u32::MAX || next_src as usize == start {
+                slice.swap(dst, src as usize);
+                order[src as usize] = u32::MAX;
+                break;
+            }
+            slice.swap(dst, src as usize);
+            dst = src as usize;
+            src = next_src;
+        }
+    }
+}
+
 fn is_cloud_online_only(item: &ExplorerFileItem) -> bool {
     item.is_cloud_placeholder || (item.attributes & K_CLOUD_PLACEHOLDER_ATTRIBUTES) != 0
 }
@@ -3151,6 +3303,7 @@ fn header_label_for_details_col(col: usize) -> &'static str {
     }
 }
 
+#[cfg(test)]
 fn rects_intersect(a: &RectF, b: &RectF) -> bool {
     a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
 }
@@ -3188,10 +3341,7 @@ fn draw_fmt_text(
     if text.is_empty() || rect.width() <= 0.0 || rect.height() <= 0.0 {
         return;
     }
-    let Some(b) = renderer.solid_brush(to_d2d_color(color)) else {
-        return;
-    };
-    let Ok(brush) = b.cast::<ID2D1Brush>() else {
+    let Some(brush) = renderer.solid_brush_base(to_d2d_color(color)) else {
         return;
     };
     let wide = to_wide(text);
@@ -3202,7 +3352,7 @@ fn draw_fmt_text(
             &wide,
             fmt,
             &d2d_r,
-            &brush,
+            brush,
             D2D1_DRAW_TEXT_OPTIONS_CLIP,
             DWRITE_MEASURING_MODE_NATURAL,
         );
@@ -3212,4 +3362,114 @@ fn draw_fmt_text(
         DWRITE_TEXT_METRICS::default(),
         DWriteCreateFactory::<IDWriteFactory>,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_items(count: usize) -> Vec<ExplorerFileItem> {
+        (0..count)
+            .map(|i| ExplorerFileItem {
+                name: format!("file_{i:04}.txt"),
+                full_path: format!(r"C:\Dir\file_{i:04}.txt"),
+                ..ExplorerFileItem::default()
+            })
+            .collect()
+    }
+
+    fn brute_force_marquee(view: &FileListView, bounds: RectF, marquee: RectF) -> BTreeSet<usize> {
+        let list_top = view.list_top(bounds);
+        let mut expected = BTreeSet::new();
+        for idx in 0..view.items.len() {
+            let screen_r = view.get_item_rect(idx, bounds);
+            let content_r = RectF::new(
+                screen_r.left,
+                screen_r.top - list_top + view.scroll_y,
+                screen_r.right,
+                screen_r.bottom - list_top + view.scroll_y,
+            );
+            if rects_intersect(&content_r, &marquee) {
+                expected.insert(idx);
+            }
+        }
+        expected
+    }
+
+    #[test]
+    fn marquee_selection_matches_brute_force_in_details_and_grid_modes() {
+        let bounds = RectF::new(10.0, 20.0, 610.0, 420.0);
+        for mode in [FileDisplayMode::Details, FileDisplayMode::LargeIcons] {
+            let mut view = FileListView::new();
+            view.set_display_mode(mode);
+            view.set_items(make_items(200), false);
+            view.scroll_y = 95.0;
+
+            for (x0, y0, x1, y1) in [
+                (20.0, 10.0, 300.0, 260.0),
+                (150.0, 120.0, 520.0, 480.0),
+                (0.0, 0.0, 5.0, 5.0),
+                (50.0, 1000.0, 400.0, 1400.0),
+            ] {
+                view.marquee_start_x = x0;
+                view.marquee_current_x = x1;
+                view.marquee_start_content_y = y0;
+                view.marquee_current_content_y = y1;
+                view.marquee_ctrl = false;
+                view.marquee_shift = false;
+                view.update_marquee_selection(bounds);
+
+                let marquee = RectF::new(x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1));
+                let expected = brute_force_marquee(&view, bounds, marquee);
+                assert_eq!(
+                    view.selected, expected,
+                    "marquee mismatch in mode {mode:?} for ({x0},{y0})-({x1},{y1})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sort_items_indirect_permutation_matches_stable_reference() {
+        let mut items: Vec<ExplorerFileItem> = (0..300usize)
+            .map(|i| {
+                let n = (i * 73) % 150; // intentional duplicate names to verify stability
+                ExplorerFileItem {
+                    name: format!("Item_{n}_v{}.rs", n % 5),
+                    full_path: format!(r"C:\Dir\Item_{n}_v{}_{i}.rs", n % 5),
+                    size_bytes: i as u64, // unique original index tag
+                    is_directory: i % 11 == 0,
+                    ..ExplorerFileItem::default()
+                }
+            })
+            .collect();
+
+        for (field, asc) in [
+            (ExplorerSortField::Name, true),
+            (ExplorerSortField::Name, false),
+            (ExplorerSortField::Path, true),
+            (ExplorerSortField::Path, false),
+        ] {
+            let mut expected = items.clone();
+            expected.sort_by(|a, b| {
+                let dir_cmp = b.is_directory.cmp(&a.is_directory);
+                if dir_cmp != std::cmp::Ordering::Equal {
+                    return dir_cmp;
+                }
+                let ord = if field == ExplorerSortField::Path {
+                    super::super::helpers::compare_natural_wide(&a.full_path, &b.full_path)
+                } else {
+                    super::super::helpers::compare_natural_wide(&a.name, &b.name)
+                };
+                if asc { ord } else { ord.reverse() }
+            });
+            FileListView::sort_items(&mut items, field, asc);
+            let actual_tags: Vec<u64> = items.iter().map(|it| it.size_bytes).collect();
+            let expected_tags: Vec<u64> = expected.iter().map(|it| it.size_bytes).collect();
+            assert_eq!(
+                actual_tags, expected_tags,
+                "mismatch for ({field:?}, {asc})"
+            );
+        }
+    }
 }

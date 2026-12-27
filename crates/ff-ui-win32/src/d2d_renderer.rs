@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
 use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
     D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_FACTORY_OPTIONS, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Bitmap1, ID2D1Brush, ID2D1Device,
     ID2D1DeviceContext, ID2D1Factory1, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
@@ -167,6 +167,8 @@ pub struct D2DRenderer {
     dwrite_factory: Option<IDWriteFactory>,
     wic_factory: Option<IWICImagingFactory>,
     shared_brush: Option<ID2D1SolidColorBrush>,
+    shared_brush_base: Option<ID2D1Brush>,
+    last_brush_color: Option<[u32; 4]>,
     text_formats: [Option<IDWriteTextFormat>; K_TEXT_STYLE_COUNT],
 
     dxgi_factory: Option<IDXGIFactory2>,
@@ -201,6 +203,8 @@ impl D2DRenderer {
             dwrite_factory: None,
             wic_factory: None,
             shared_brush: None,
+            shared_brush_base: None,
+            last_brush_color: None,
             text_formats: Default::default(),
             dxgi_factory: None,
             swap_chain: None,
@@ -235,7 +239,9 @@ impl D2DRenderer {
         self.height = self.height.max(1);
 
         // Release device-bound resources before recreating the DirectComposition target for `self.hwnd`.
+        self.shared_brush_base = None;
         self.shared_brush = None;
+        self.last_brush_color = None;
         self.d2d_context = None;
         self.d2d_device = None;
         self.dxgi_device = None;
@@ -649,21 +655,54 @@ impl D2DRenderer {
         recreated
     }
 
-    /// Zero-allocation cached solid brush helper; updates color in place.
-    pub fn solid_brush(&mut self, color: D2D1_COLOR_F) -> Option<&ID2D1SolidColorBrush> {
-        let ctx = self.d2d_context.as_ref()?;
+    #[inline]
+    fn ensure_shared_brush_color(&mut self, color: D2D1_COLOR_F) -> bool {
+        let color_bits = [
+            color.r.to_bits(),
+            color.g.to_bits(),
+            color.b.to_bits(),
+            color.a.to_bits(),
+        ];
         if self.shared_brush.is_none() {
+            let Some(ctx) = self.d2d_context.as_ref() else {
+                return false;
+            };
             // SAFETY: Creating the single reusable solid color brush for steady-state rendering.
-            let brush = unsafe { ctx.CreateSolidColorBrush(&color, None).ok()? };
+            let Ok(brush) = (unsafe { ctx.CreateSolidColorBrush(&color, None) }) else {
+                return false;
+            };
+            let base = brush.cast::<ID2D1Brush>().ok();
             self.shared_brush = Some(brush);
-            return self.shared_brush.as_ref();
+            self.shared_brush_base = base;
+            self.last_brush_color = Some(color_bits);
+            return true;
         }
-        let brush = self.shared_brush.as_ref()?;
-        // SAFETY: Updating cached brush color in place.
-        unsafe {
-            brush.SetColor(&color);
+        if self.last_brush_color != Some(color_bits) {
+            if let Some(brush) = self.shared_brush.as_ref() {
+                // SAFETY: Updating cached brush color in place.
+                unsafe {
+                    brush.SetColor(&color);
+                }
+            }
+            self.last_brush_color = Some(color_bits);
         }
-        Some(brush)
+        true
+    }
+
+    /// Zero-allocation cached solid brush helper; updates color in place only when changed.
+    pub fn solid_brush(&mut self, color: D2D1_COLOR_F) -> Option<&ID2D1SolidColorBrush> {
+        if !self.ensure_shared_brush_color(color) {
+            return None;
+        }
+        self.shared_brush.as_ref()
+    }
+
+    /// Zero-allocation cached base `ID2D1Brush` helper avoiding per-draw COM `QueryInterface`.
+    pub fn solid_brush_base(&mut self, color: D2D1_COLOR_F) -> Option<&ID2D1Brush> {
+        if !self.ensure_shared_brush_color(color) {
+            return None;
+        }
+        self.shared_brush_base.as_ref()
     }
 
     /// Returns a lazily created, cached device-independent DirectWrite text format.

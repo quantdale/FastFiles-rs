@@ -3,7 +3,7 @@
 
 use std::ffi::c_void;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ff_protocol::windows_path::windows_path_equal;
 use ff_ui_core::ui_theme::{UiMetrics, get_ui_theme};
@@ -24,8 +24,8 @@ use windows::Win32::System::Com::{
     CoTaskMemFree, DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM, TYMED_HGLOBAL,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
-    RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GHND, GMEM_MOVEABLE, GlobalAlloc};
@@ -410,14 +410,27 @@ pub fn read_files_from_clipboard(owner: HWND) -> (Vec<String>, bool) {
 }
 
 /// Returns `true` if `CF_HDROP` is currently present on the clipboard.
+/// Uses a `GetClipboardSequenceNumber()` cache and lock-free `IsClipboardFormatAvailable(15)`
+/// so steady-state UI frames never call `OpenClipboard` or sleep on clipboard contention.
 #[must_use]
-pub fn has_files_on_clipboard(owner: HWND) -> bool {
-    if !try_open_clipboard(owner) {
-        return false;
+pub fn has_files_on_clipboard(_owner: HWND) -> bool {
+    // Bit layout: bits 0..32 = sequence number, bit 32 = cache valid, bit 33 = has CF_HDROP.
+    static CLIPBOARD_FILES_CACHE: AtomicU64 = AtomicU64::new(0);
+    // SAFETY: `GetClipboardSequenceNumber` is a lock-free Win32 query.
+    let seq = unsafe { GetClipboardSequenceNumber() };
+    if seq != 0 {
+        let cached = CLIPBOARD_FILES_CACHE.load(Ordering::Acquire);
+        if (cached & (1u64 << 32)) != 0 && (cached as u32) == seq {
+            return (cached & (1u64 << 33)) != 0;
+        }
     }
-    let _closer = ClipboardCloser;
-    // SAFETY: Clipboard is open; `GetClipboardData(15)` tests presence without dereferencing.
-    unsafe { GetClipboardData(15).is_ok() }
+    // SAFETY: `IsClipboardFormatAvailable(CF_HDROP=15)` is lock-free and never opens the clipboard.
+    let has = unsafe { IsClipboardFormatAvailable(15).is_ok() };
+    if seq != 0 {
+        let packed = u64::from(seq) | (1u64 << 32) | (u64::from(has) << 33);
+        CLIPBOARD_FILES_CACHE.store(packed, Ordering::Release);
+    }
+    has
 }
 
 /// Writes `CFSTR_PERFORMEDDROPEFFECT` onto the current OLE clipboard object when sequence matches.

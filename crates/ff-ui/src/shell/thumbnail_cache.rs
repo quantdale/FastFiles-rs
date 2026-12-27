@@ -507,15 +507,20 @@ impl ThumbnailCache {
             attributes
         };
 
-        let dehydrated = is_cloud_placeholder_attributes(effective_attrs)
-            || is_dehydrated_cloud_placeholder_path(path);
-        let cache_only = dehydrated
-            || (effective_attrs != INVALID_FILE_ATTRIBUTES
-                && (effective_attrs
-                    & (FILE_ATTRIBUTE_REPARSE_POINT.0
-                        | FILE_ATTRIBUTE_UNPINNED.0
-                        | K_CLOUD_PLACEHOLDER_ATTRIBUTES))
-                    != 0);
+        const CLOUD_OR_REPARSE_MASK: u32 = FILE_ATTRIBUTE_REPARSE_POINT.0
+            | FILE_ATTRIBUTE_UNPINNED.0
+            | K_CLOUD_PLACEHOLDER_ATTRIBUTES;
+        let has_cloud_or_reparse_bits = effective_attrs != INVALID_FILE_ATTRIBUTES
+            && (effective_attrs & CLOUD_OR_REPARSE_MASK) != 0;
+
+        let dehydrated = if is_cloud_placeholder_attributes(effective_attrs) {
+            true
+        } else if has_cloud_or_reparse_bits {
+            is_dehydrated_cloud_placeholder_path(path)
+        } else {
+            false
+        };
+        let cache_only = dehydrated || has_cloud_or_reparse_bits;
 
         let path_wide = to_wide_null(path);
         // SAFETY: Resolving `IShellItem` from parsing name (`path` then `ext_wide`).
