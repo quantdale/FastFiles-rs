@@ -48,6 +48,8 @@ fn format_byte_array(bytes: &[u8; 20]) -> String {
 }
 
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+
     let profile = env::var("PROFILE").unwrap_or_default();
     let opt_level = env::var("OPT_LEVEL").unwrap_or_default();
     let is_release_test = cfg!(feature = "release-test");
