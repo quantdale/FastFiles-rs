@@ -15,8 +15,8 @@ pub struct FlatChildrenMap {
     keys: Vec<EntryKey>,
     values: Vec<u32>,
     states: Vec<u8>,
-    offsets: Vec<usize>,
-    counts: Vec<usize>,
+    offsets: Vec<u32>,
+    counts: Vec<u32>,
     count: usize,
     tombstone_count: usize,
     live_child_links: usize,
@@ -72,12 +72,12 @@ impl FlatChildrenMap {
 
     #[inline]
     pub fn offset_capacity_bytes(&self) -> usize {
-        self.offsets.capacity() * std::mem::size_of::<usize>()
+        self.offsets.capacity() * std::mem::size_of::<u32>()
     }
 
     #[inline]
     pub fn count_capacity_bytes(&self) -> usize {
-        self.counts.capacity() * std::mem::size_of::<usize>()
+        self.counts.capacity() * std::mem::size_of::<u32>()
     }
 
     #[inline]
@@ -100,8 +100,8 @@ impl FlatChildrenMap {
         if probe.exhausted || probe.index == self.keys.len() || self.states[probe.index] != 1 {
             return &[];
         }
-        let off = self.offsets[probe.index];
-        let cnt = self.counts[probe.index];
+        let off = self.offsets[probe.index] as usize;
+        let cnt = self.counts[probe.index] as usize;
         &self.values[off..off + cnt]
     }
 
@@ -116,8 +116,8 @@ impl FlatChildrenMap {
             if self.states[index] != 1 {
                 continue;
             }
-            let offset = self.offsets[index];
-            let count = self.counts[index];
+            let offset = self.offsets[index] as usize;
+            let count = self.counts[index] as usize;
             for child in 0..count {
                 self.values[offset + child] = f(self.values[offset + child]);
             }
@@ -157,21 +157,27 @@ impl FlatChildrenMap {
         }
 
         if idx < self.keys.len() && self.states[idx] == 1 {
-            let off = self.offsets[idx];
-            let cnt = self.counts[idx];
+            let off = self.offsets[idx] as usize;
+            let cnt = self.counts[idx] as usize;
             if off + cnt != self.values.len() {
                 let new_off = self.values.len();
+                let new_off_u32 = u32::try_from(new_off)
+                    .expect("FlatChildrenMap values arena offset overflowed u32");
                 self.values.resize(new_off + cnt + 1, 0);
                 if cnt > 0 {
                     self.values.copy_within(off..off + cnt, new_off);
                 }
                 self.values[new_off + cnt] = child_index;
-                self.offsets[idx] = new_off;
-                self.counts[idx] += 1;
+                self.offsets[idx] = new_off_u32;
+                self.counts[idx] = self.counts[idx]
+                    .checked_add(1)
+                    .expect("FlatChildrenMap child count overflowed u32");
                 self.live_child_links += 1;
             } else {
                 self.values.push(child_index);
-                self.counts[idx] += 1;
+                self.counts[idx] = self.counts[idx]
+                    .checked_add(1)
+                    .expect("FlatChildrenMap child count overflowed u32");
                 self.live_child_links += 1;
             }
             if self.values.len() > self.live_child_links * 2 + 1024 {
@@ -180,13 +186,15 @@ impl FlatChildrenMap {
             return;
         }
 
+        let new_off_u32 = u32::try_from(self.values.len())
+            .expect("FlatChildrenMap values arena offset overflowed u32");
         self.values.push(child_index);
         if self.states[idx] == 2 && self.tombstone_count > 0 {
             self.tombstone_count -= 1;
         }
         self.keys[idx] = key;
         self.states[idx] = 1;
-        self.offsets[idx] = self.values.len() - 1;
+        self.offsets[idx] = new_off_u32;
         self.counts[idx] = 1;
         self.count += 1;
         self.live_child_links += 1;
@@ -198,8 +206,8 @@ impl FlatChildrenMap {
             return;
         }
         let idx = probe.index;
-        let off = self.offsets[idx];
-        let cnt = self.counts[idx];
+        let off = self.offsets[idx] as usize;
+        let cnt = self.counts[idx] as usize;
         for i in 0..cnt {
             if self.values[off + i] == child_index {
                 self.values[off + i] = self.values[off + cnt - 1];
@@ -235,9 +243,10 @@ impl FlatChildrenMap {
             if self.states[i] != 1 {
                 continue;
             }
-            let cnt = self.counts[i];
-            let off = self.offsets[i];
-            *next_off = next_values.len();
+            let cnt = self.counts[i] as usize;
+            let off = self.offsets[i] as usize;
+            *next_off = u32::try_from(next_values.len())
+                .expect("FlatChildrenMap compacted offset overflowed u32");
             if cnt > 0 {
                 next_values.extend_from_slice(&self.values[off..off + cnt]);
             }
@@ -252,8 +261,8 @@ impl FlatChildrenMap {
             let mut next_keys = vec![EntryKey::default(); new_buckets];
             let mut next_values = Vec::with_capacity(self.live_child_links);
             let mut next_states = vec![0u8; new_buckets];
-            let mut next_offsets = vec![0usize; new_buckets];
-            let mut next_counts = vec![0usize; new_buckets];
+            let mut next_offsets = vec![0u32; new_buckets];
+            let mut next_counts = vec![0u32; new_buckets];
             let mut next_count = 0usize;
             let mask = new_buckets - 1;
             let mut placed = true;
@@ -263,17 +272,19 @@ impl FlatChildrenMap {
                     continue;
                 }
                 let cnt = self.counts[i];
-                let off = self.offsets[i];
+                let cnt_usize = cnt as usize;
+                let off = self.offsets[i] as usize;
                 let mut idx = (self.keys[i].hash_u64() as usize) & mask;
                 let mut found = false;
                 for _ in 0..Self::K_MAX_PROBE_DISTANCE {
                     if next_states[idx] == 0 {
                         next_keys[idx] = self.keys[i];
                         next_states[idx] = 1;
-                        next_offsets[idx] = next_values.len();
+                        next_offsets[idx] = u32::try_from(next_values.len())
+                            .expect("FlatChildrenMap grown offset overflowed u32");
                         next_counts[idx] = cnt;
-                        if cnt > 0 {
-                            next_values.extend_from_slice(&self.values[off..off + cnt]);
+                        if cnt_usize > 0 {
+                            next_values.extend_from_slice(&self.values[off..off + cnt_usize]);
                         }
                         next_count += 1;
                         found = true;

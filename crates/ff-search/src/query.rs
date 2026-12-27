@@ -9,7 +9,7 @@ use windows_sys::Win32::Foundation::SYSTEMTIME;
 
 use crate::needle::{
     AsciiFoldNeedle, fold_ascii_u16, glob_matches, glob_matches_u16, has_ordinal_extension,
-    has_ordinal_extension_u16, is_ascii_u16,
+    has_ordinal_extension_u16, is_ascii_u16, ordinal_equal, ordinal_equal_u16,
 };
 use crate::path::same_volume;
 use crate::win32;
@@ -1092,26 +1092,148 @@ fn normalize_kind_alias(raw: &str) -> String {
     }
 }
 
+macro_rules! u16_ext_lit {
+    ($s:literal) => {{
+        const BYTES: &[u8] = $s.as_bytes();
+        const LEN: usize = BYTES.len();
+        const ARR: [u16; LEN] = {
+            let mut out = [0u16; LEN];
+            let mut i = 0;
+            while i < LEN {
+                out[i] = BYTES[i] as u16;
+                i += 1;
+            }
+            out
+        };
+        &ARR as &[u16]
+    }};
+}
+
 const IMAGE_EXTS: &[&str] = &[
     "png", "jpg", "jpeg", "gif", "bmp", "webp", "svg", "ico", "tif", "tiff", "heic", "heif",
     "avif", "jfif", "psd", "raw", "dng",
 ];
+const IMAGE_EXTS_U16: &[&[u16]] = &[
+    u16_ext_lit!("png"),
+    u16_ext_lit!("jpg"),
+    u16_ext_lit!("jpeg"),
+    u16_ext_lit!("gif"),
+    u16_ext_lit!("bmp"),
+    u16_ext_lit!("webp"),
+    u16_ext_lit!("svg"),
+    u16_ext_lit!("ico"),
+    u16_ext_lit!("tif"),
+    u16_ext_lit!("tiff"),
+    u16_ext_lit!("heic"),
+    u16_ext_lit!("heif"),
+    u16_ext_lit!("avif"),
+    u16_ext_lit!("jfif"),
+    u16_ext_lit!("psd"),
+    u16_ext_lit!("raw"),
+    u16_ext_lit!("dng"),
+];
 const DOC_EXTS: &[&str] = &[
     "pdf", "doc", "docx", "txt", "md", "rtf", "odt", "xls", "xlsx", "csv", "ppt", "pptx",
+];
+const DOC_EXTS_U16: &[&[u16]] = &[
+    u16_ext_lit!("pdf"),
+    u16_ext_lit!("doc"),
+    u16_ext_lit!("docx"),
+    u16_ext_lit!("txt"),
+    u16_ext_lit!("md"),
+    u16_ext_lit!("rtf"),
+    u16_ext_lit!("odt"),
+    u16_ext_lit!("xls"),
+    u16_ext_lit!("xlsx"),
+    u16_ext_lit!("csv"),
+    u16_ext_lit!("ppt"),
+    u16_ext_lit!("pptx"),
 ];
 const VIDEO_EXTS: &[&str] = &[
     "mp4", "mkv", "avi", "mov", "wmv", "webm", "m4v", "flv", "ts",
 ];
+const VIDEO_EXTS_U16: &[&[u16]] = &[
+    u16_ext_lit!("mp4"),
+    u16_ext_lit!("mkv"),
+    u16_ext_lit!("avi"),
+    u16_ext_lit!("mov"),
+    u16_ext_lit!("wmv"),
+    u16_ext_lit!("webm"),
+    u16_ext_lit!("m4v"),
+    u16_ext_lit!("flv"),
+    u16_ext_lit!("ts"),
+];
 const AUDIO_EXTS: &[&str] = &["mp3", "wav", "flac", "aac", "ogg", "m4a", "wma", "opus"];
+const AUDIO_EXTS_U16: &[&[u16]] = &[
+    u16_ext_lit!("mp3"),
+    u16_ext_lit!("wav"),
+    u16_ext_lit!("flac"),
+    u16_ext_lit!("aac"),
+    u16_ext_lit!("ogg"),
+    u16_ext_lit!("m4a"),
+    u16_ext_lit!("wma"),
+    u16_ext_lit!("opus"),
+];
 const ARCHIVE_EXTS: &[&str] = &[
     "zip", "7z", "rar", "tar", "gz", "bz2", "xz", "zst", "cab", "iso",
+];
+const ARCHIVE_EXTS_U16: &[&[u16]] = &[
+    u16_ext_lit!("zip"),
+    u16_ext_lit!("7z"),
+    u16_ext_lit!("rar"),
+    u16_ext_lit!("tar"),
+    u16_ext_lit!("gz"),
+    u16_ext_lit!("bz2"),
+    u16_ext_lit!("xz"),
+    u16_ext_lit!("zst"),
+    u16_ext_lit!("cab"),
+    u16_ext_lit!("iso"),
 ];
 const CODE_EXTS: &[&str] = &[
     "cpp", "c", "h", "hpp", "cs", "py", "js", "ts", "tsx", "jsx", "rs", "go", "java", "kt", "rb",
     "php", "html", "css", "scss", "json", "xml", "yaml", "yml", "toml", "sql", "ps1", "sh",
     "cmake",
 ];
+const CODE_EXTS_U16: &[&[u16]] = &[
+    u16_ext_lit!("cpp"),
+    u16_ext_lit!("c"),
+    u16_ext_lit!("h"),
+    u16_ext_lit!("hpp"),
+    u16_ext_lit!("cs"),
+    u16_ext_lit!("py"),
+    u16_ext_lit!("js"),
+    u16_ext_lit!("ts"),
+    u16_ext_lit!("tsx"),
+    u16_ext_lit!("jsx"),
+    u16_ext_lit!("rs"),
+    u16_ext_lit!("go"),
+    u16_ext_lit!("java"),
+    u16_ext_lit!("kt"),
+    u16_ext_lit!("rb"),
+    u16_ext_lit!("php"),
+    u16_ext_lit!("html"),
+    u16_ext_lit!("css"),
+    u16_ext_lit!("scss"),
+    u16_ext_lit!("json"),
+    u16_ext_lit!("xml"),
+    u16_ext_lit!("yaml"),
+    u16_ext_lit!("yml"),
+    u16_ext_lit!("toml"),
+    u16_ext_lit!("sql"),
+    u16_ext_lit!("ps1"),
+    u16_ext_lit!("sh"),
+    u16_ext_lit!("cmake"),
+];
 const EXE_EXTS: &[&str] = &["exe", "msi", "dll", "bat", "cmd", "com", "ps1"];
+const EXE_EXTS_U16: &[&[u16]] = &[
+    u16_ext_lit!("exe"),
+    u16_ext_lit!("msi"),
+    u16_ext_lit!("dll"),
+    u16_ext_lit!("bat"),
+    u16_ext_lit!("cmd"),
+    u16_ext_lit!("com"),
+    u16_ext_lit!("ps1"),
+];
 
 fn kind_extensions(kind: &str) -> &'static [&'static str] {
     match kind {
@@ -1125,6 +1247,18 @@ fn kind_extensions(kind: &str) -> &'static [&'static str] {
     }
 }
 
+fn kind_extensions_u16(kind: &str) -> &'static [&'static [u16]] {
+    match kind {
+        "image" => IMAGE_EXTS_U16,
+        "document" => DOC_EXTS_U16,
+        "video" => VIDEO_EXTS_U16,
+        "audio" => AUDIO_EXTS_U16,
+        "archive" => ARCHIVE_EXTS_U16,
+        "code" => CODE_EXTS_U16,
+        _ => EXE_EXTS_U16,
+    }
+}
+
 fn matches_kind(kind: &str, name: &str, is_directory: bool) -> bool {
     if kind == "folder" {
         return is_directory;
@@ -1135,9 +1269,13 @@ fn matches_kind(kind: &str, name: &str, is_directory: bool) -> bool {
     if is_directory {
         return false;
     }
+    let Some(dot) = name.rfind('.') else {
+        return false;
+    };
+    let ext_slice = &name[dot + 1..];
     kind_extensions(kind)
         .iter()
-        .any(|ext| has_ordinal_extension(name, ext))
+        .any(|ext| ordinal_equal(ext_slice, ext))
 }
 
 fn matches_kind_u16(kind: &str, name: &[u16], is_directory: bool) -> bool {
@@ -1150,10 +1288,13 @@ fn matches_kind_u16(kind: &str, name: &[u16], is_directory: bool) -> bool {
     if is_directory {
         return false;
     }
-    kind_extensions(kind).iter().any(|ext| {
-        let ext_u16: Vec<u16> = ext.encode_utf16().collect();
-        has_ordinal_extension_u16(name, &ext_u16)
-    })
+    let Some(dot) = name.iter().rposition(|&u| u == b'.' as u16) else {
+        return false;
+    };
+    let ext_slice = &name[dot + 1..];
+    kind_extensions_u16(kind)
+        .iter()
+        .any(|&ext| ordinal_equal_u16(ext_slice, ext))
 }
 
 fn matches_full_path(folder: &str, name: &str, needle: &AsciiFoldNeedle) -> bool {

@@ -210,6 +210,7 @@ pub struct Projection {
     parent_to_children: FlatChildrenMap,
     dense_iteration_order_valid: bool,
     filename_trigram_postings: HashMap<u64, Vec<u32>>,
+    filename_trigram_posting_capacity_slots: usize,
     filename_exceptional_entries: Vec<u32>,
     filename_index_valid: bool,
     filename_index_building: bool,
@@ -244,6 +245,7 @@ impl Projection {
             parent_to_children: FlatChildrenMap::new(),
             dense_iteration_order_valid: false,
             filename_trigram_postings: HashMap::new(),
+            filename_trigram_posting_capacity_slots: 0,
             filename_exceptional_entries: Vec::new(),
             filename_index_valid: true,
             filename_index_building: false,
@@ -378,22 +380,18 @@ impl Projection {
     }
 
     pub fn estimated_memory_bytes(&self) -> usize {
-        let mut result = self.entries.capacity() * std::mem::size_of::<ProjectionEntry>()
+        self.entries.capacity() * std::mem::size_of::<ProjectionEntry>()
             + self.free_list.capacity() * std::mem::size_of::<u32>()
             + self.id_to_index.memory_usage_bytes()
             + self.parent_to_children.memory_usage_bytes()
             + self.name_pool.memory_usage_bytes()
             + self.filename_exceptional_entries.capacity() * std::mem::size_of::<u32>()
             + self.name_char_masks.capacity() * std::mem::size_of::<u64>()
-            + self.last_access_times.capacity() * std::mem::size_of::<AtomicU64>();
-
-        for posting in self.filename_trigram_postings.values() {
-            result += std::mem::size_of::<u64>()
-                + std::mem::size_of::<Vec<u32>>()
-                + posting.capacity() * std::mem::size_of::<u32>();
-        }
-        result += self.filename_trigram_postings.capacity() * std::mem::size_of::<usize>();
-        result
+            + self.last_access_times.capacity() * std::mem::size_of::<AtomicU64>()
+            + self.filename_trigram_postings.len()
+                * (std::mem::size_of::<u64>() + std::mem::size_of::<Vec<u32>>())
+            + self.filename_trigram_posting_capacity_slots * std::mem::size_of::<u32>()
+            + self.filename_trigram_postings.capacity() * std::mem::size_of::<usize>()
     }
 
     pub fn get_memory_breakdown(&self) -> MemoryBreakdown {
@@ -537,12 +535,9 @@ impl Projection {
         let key = EntryKey::new(volume_row_id, record.id);
         if let Some(&index) = self.id_to_index.get(&key) {
             let idx = index as usize;
-            let old_name: Vec<u16> = if self.filename_index_valid {
-                self.name_pool.get(self.entries[idx].name_id).to_vec()
-            } else {
-                Vec::new()
-            };
+            let old_name_id = self.entries[idx].name_id;
             let name_id = self.name_pool.intern(&record.name);
+            let name_changed = name_id != old_name_id;
             let prev_parent = self.entries[idx].parent_frn;
             if prev_parent != record.parent_id {
                 if record.parent_id != record.id {
@@ -552,8 +547,8 @@ impl Projection {
                 self.parent_to_children
                     .remove(&EntryKey::new(volume_row_id, prev_parent), index);
             }
-            if self.filename_index_valid {
-                self.remove_filename_index_entry(index, &old_name);
+            if name_changed && self.filename_index_valid {
+                self.remove_filename_index_entry(index, old_name_id);
             }
             let entry = &mut self.entries[idx];
             entry.parent_frn = record.parent_id;
@@ -565,15 +560,18 @@ impl Projection {
             entry.last_modified_time = record.last_modified_time;
             entry.last_access_time = record.last_access_time;
             entry.attributes = record.attributes;
-            entry.name_ascii_lower = is_ascii_lower(&record.name);
-            entry.name_is_ascii = is_ascii(&record.name);
-
-            if idx >= self.name_char_masks.len() {
-                self.name_char_masks.resize(idx + 1, 0);
+            if name_changed {
+                entry.name_ascii_lower = is_ascii_lower(&record.name);
+                entry.name_is_ascii = is_ascii(&record.name);
+                if idx >= self.name_char_masks.len() {
+                    self.name_char_masks.resize(idx + 1, 0);
+                }
+                self.name_char_masks[idx] = Self::compute_ascii_fold_char_mask(&record.name);
             }
-            self.name_char_masks[idx] = Self::compute_ascii_fold_char_mask(&record.name);
             self.touch_index(index);
-            self.add_filename_index_entry(index);
+            if name_changed {
+                self.add_filename_index_entry(index);
+            }
             return;
         }
 
@@ -692,8 +690,8 @@ impl Projection {
 
         let idx = index as usize;
         if self.filename_index_valid {
-            let name = self.name_pool.get(self.entries[idx].name_id).to_vec();
-            self.remove_filename_index_entry(index, &name);
+            let old_name_id = self.entries[idx].name_id;
+            self.remove_filename_index_entry(index, old_name_id);
         }
         let parent_frn = self.entries[idx].parent_frn;
         self.parent_to_children
@@ -1476,6 +1474,7 @@ impl Projection {
     fn invalidate_filename_index(&mut self) {
         self.filename_index_valid = false;
         self.filename_trigram_postings.clear();
+        self.filename_trigram_posting_capacity_slots = 0;
         self.filename_exceptional_entries.clear();
     }
 
@@ -1494,23 +1493,34 @@ impl Projection {
         let folded = fold_ascii_utf16(name);
         for trigram in unique_trigrams(&folded) {
             let posting = self.filename_trigram_postings.entry(trigram).or_default();
+            let old_cap = posting.capacity();
             if self.filename_index_building {
                 posting.push(index);
             } else {
                 insert_sorted(posting, index);
             }
+            let new_cap = posting.capacity();
+            if new_cap != old_cap {
+                self.filename_trigram_posting_capacity_slots = self
+                    .filename_trigram_posting_capacity_slots
+                    .saturating_sub(old_cap)
+                    .saturating_add(new_cap);
+            }
         }
     }
 
-    fn remove_filename_index_entry(&mut self, index: u32, name: &[u16]) {
+    fn remove_filename_index_entry(&mut self, index: u32, name_id: NameId) {
         if !self.filename_index_valid {
             return;
         }
-        if name_requires_candidate_side_set(name) {
+        let name = self.name_pool.get(name_id);
+        let exceptional = name_requires_candidate_side_set(name);
+        let folded = fold_ascii_utf16(name);
+        let trigrams = unique_trigrams(&folded);
+        if exceptional {
             erase_sorted(&mut self.filename_exceptional_entries, index);
         }
-        let folded = fold_ascii_utf16(name);
-        for trigram in unique_trigrams(&folded) {
+        for trigram in trigrams {
             let mut remove_key = false;
             if let Some(posting) = self.filename_trigram_postings.get_mut(&trigram) {
                 erase_sorted(posting, index);
@@ -1518,14 +1528,17 @@ impl Projection {
                     remove_key = true;
                 }
             }
-            if remove_key {
-                self.filename_trigram_postings.remove(&trigram);
+            if remove_key && let Some(removed) = self.filename_trigram_postings.remove(&trigram) {
+                self.filename_trigram_posting_capacity_slots = self
+                    .filename_trigram_posting_capacity_slots
+                    .saturating_sub(removed.capacity());
             }
         }
     }
 
     fn rebuild_filename_index(&mut self) {
         self.filename_trigram_postings.clear();
+        self.filename_trigram_posting_capacity_slots = 0;
         self.filename_exceptional_entries.clear();
         self.filename_index_valid = true;
         self.filename_index_building = true;
@@ -1568,9 +1581,12 @@ impl Projection {
         self.parent_to_children.shrink_to_fit();
         self.filename_exceptional_entries.shrink_to_fit();
         self.name_char_masks.shrink_to_fit();
+        let mut total_posting_cap = 0usize;
         for posting in self.filename_trigram_postings.values_mut() {
             posting.shrink_to_fit();
+            total_posting_cap += posting.capacity();
         }
+        self.filename_trigram_posting_capacity_slots = total_posting_cap;
     }
 }
 
@@ -1686,5 +1702,85 @@ fn saturating_add_assign(dest: &mut u64, value: u64, overflowed: &mut bool) {
             *dest = u64::MAX;
             *overflowed = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_rec(id: u64, parent: u64, name: &str, size: u64) -> EntryRecord {
+        EntryRecord {
+            id: FileId::from_ntfs(id),
+            parent_id: FileId::from_ntfs(parent),
+            name: name.encode_utf16().collect(),
+            size_bytes: size,
+            allocated_size_bytes: size,
+            allocated_size_known: true,
+            ..EntryRecord::default()
+        }
+    }
+
+    #[test]
+    fn incremental_estimated_memory_bytes_matches_breakdown_exactly() {
+        let mut proj = Projection::new();
+        let vol = VolumeRowId(1);
+        assert_eq!(
+            proj.estimated_memory_bytes(),
+            proj.get_memory_breakdown().modeled_category_bytes
+        );
+
+        for i in 1..=200u64 {
+            proj.upsert(
+                vol,
+                &make_rec(i, 1, &format!("alpha_beta_{i:03}.rs"), i * 10),
+            );
+        }
+        assert_eq!(
+            proj.estimated_memory_bytes(),
+            proj.get_memory_breakdown().modeled_category_bytes
+        );
+
+        // Same-name metadata update (should skip filename index churn and stay exact).
+        for i in 1..=50u64 {
+            proj.upsert(
+                vol,
+                &make_rec(i, 1, &format!("alpha_beta_{i:03}.rs"), i * 20),
+            );
+        }
+        assert_eq!(
+            proj.estimated_memory_bytes(),
+            proj.get_memory_breakdown().modeled_category_bytes
+        );
+
+        // Rename updates.
+        for i in 51..=100u64 {
+            proj.upsert(vol, &make_rec(i, 1, &format!("gamma_delta_{i:03}.toml"), i));
+        }
+        assert_eq!(
+            proj.estimated_memory_bytes(),
+            proj.get_memory_breakdown().modeled_category_bytes
+        );
+
+        // Removals.
+        for i in 1..=75u64 {
+            proj.remove(vol, FileId::from_ntfs(i));
+        }
+        assert_eq!(
+            proj.estimated_memory_bytes(),
+            proj.get_memory_breakdown().modeled_category_bytes
+        );
+
+        // Bulk scan toggle + rebuild + shrink.
+        proj.set_bulk_scan_active(true);
+        assert_eq!(
+            proj.estimated_memory_bytes(),
+            proj.get_memory_breakdown().modeled_category_bytes
+        );
+        proj.set_bulk_scan_active(false);
+        assert_eq!(
+            proj.estimated_memory_bytes(),
+            proj.get_memory_breakdown().modeled_category_bytes
+        );
     }
 }

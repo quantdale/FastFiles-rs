@@ -7,7 +7,7 @@ use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+use windows_sys::Win32::Globalization::{CSTR_EQUAL, CSTR_GREATER_THAN, CompareStringOrdinal};
 
 // 0 = unprobed, 1 = non-exceptional, 2 = exceptional.
 static FOLD_PROBE_CACHE: [AtomicU8; 65536] = [const { AtomicU8::new(0) }; 65536];
@@ -36,16 +36,30 @@ pub(crate) fn unit_may_fold_to_ascii(unit: u16) -> bool {
         return verdict == 2;
     }
 
-    let mut exceptional = false;
-    for ascii in 0u16..0x80u16 {
-        // SAFETY: Both `unit` and `ascii` point to single 16-bit code units on the stack
-        // with length `1`. `CompareStringOrdinal` reads only 1 code unit from each.
-        let res = unsafe { CompareStringOrdinal(&unit, 1, &ascii, 1, 1) };
-        if res == 0 || res == CSTR_EQUAL {
-            exceptional = true;
-            break;
+    // Fast path: under Win32 `CompareStringOrdinal(..., TRUE)`, every ASCII unit `0x00..=0x7F`
+    // uppercases to `<= 0x7F` (with `0x7F` itself uppercasing to `0x7F`). Therefore, if `unit`
+    // compares strictly greater than `0x7F`, it cannot fold-equal any ASCII unit.
+    let ascii_max: u16 = 0x7F;
+    // SAFETY: Both `unit` and `ascii_max` point to single 16-bit code units on the stack with
+    // length `1`. `CompareStringOrdinal` reads only 1 code unit from each.
+    let bound_res = unsafe { CompareStringOrdinal(&unit, 1, &ascii_max, 1, 1) };
+    let exceptional = if bound_res == CSTR_GREATER_THAN {
+        false
+    } else if bound_res == 0 {
+        true
+    } else {
+        let mut found = false;
+        for ascii in 0u16..0x80u16 {
+            // SAFETY: Both `unit` and `ascii` point to single 16-bit code units on the stack
+            // with length `1`. `CompareStringOrdinal` reads only 1 code unit from each.
+            let res = unsafe { CompareStringOrdinal(&unit, 1, &ascii, 1, 1) };
+            if res == 0 || res == CSTR_EQUAL {
+                found = true;
+                break;
+            }
         }
-    }
+        found
+    };
     FOLD_PROBE_CACHE[unit as usize].store(if exceptional { 2 } else { 1 }, Ordering::Release);
     exceptional
 }
@@ -190,4 +204,33 @@ pub(crate) fn current_windows_os_build() -> String {
         "{}.{}.{}.{}",
         info.dw_major_version, info.dw_minor_version, info.dw_build_number, ubr
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_unit_may_fold_to_ascii_matches_exhaustive_bmp_probe() {
+        for unit in 0x80u32..0x10000u32 {
+            if (0xD800..=0xDFFF).contains(&unit) {
+                continue;
+            }
+            let u = unit as u16;
+            if TESTING_FORCE_EXCEPTIONAL[u as usize].load(Ordering::Relaxed) != 0 {
+                continue;
+            }
+            let fast = unit_may_fold_to_ascii(u);
+            let mut brute = false;
+            for ascii in 0u16..0x80u16 {
+                // SAFETY: `u` and `ascii` point to valid single UTF-16 code units on the stack.
+                let res = unsafe { CompareStringOrdinal(&u, 1, &ascii, 1, 1) };
+                if res == 0 || res == CSTR_EQUAL {
+                    brute = true;
+                    break;
+                }
+            }
+            assert_eq!(fast, brute, "mismatch at BMP unit {u:#06x}");
+        }
+    }
 }

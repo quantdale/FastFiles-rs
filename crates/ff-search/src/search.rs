@@ -522,6 +522,39 @@ struct HeapItem {
     field: SortField,
     descending: bool,
     scope_path: Arc<str>,
+    noise_penalty: i32,
+    name_utf16_len: usize,
+    folder_utf16_len: usize,
+    out_of_scope_rank: i32,
+}
+
+impl HeapItem {
+    fn new(result: SearchResult, field: SortField, descending: bool, scope_path: Arc<str>) -> Self {
+        let (noise_penalty, name_utf16_len, folder_utf16_len, out_of_scope_rank) =
+            if field == SortField::Relevance {
+                let noise = folder_noise_penalty(&result.candidate.folder);
+                let name_len = utf16_len(&result.candidate.name);
+                let folder_len = utf16_len(&result.candidate.folder);
+                let rank = if scope_path.is_empty() {
+                    0
+                } else {
+                    i32::from(!is_in_or_under_scope(&result.candidate.folder, &scope_path))
+                };
+                (noise, name_len, folder_len, rank)
+            } else {
+                (0, 0, 0, 0)
+            };
+        Self {
+            result,
+            field,
+            descending,
+            scope_path,
+            noise_penalty,
+            name_utf16_len,
+            folder_utf16_len,
+            out_of_scope_rank,
+        }
+    }
 }
 
 impl PartialEq for HeapItem {
@@ -540,6 +573,45 @@ impl PartialOrd for HeapItem {
 
 impl Ord for HeapItem {
     fn cmp(&self, other: &Self) -> Ordering {
+        if self.field == SortField::Relevance {
+            let mut ord = (self.result.tier as u8).cmp(&(other.result.tier as u8));
+            if ord == Ordering::Equal {
+                ord = self.noise_penalty.cmp(&other.noise_penalty);
+            }
+            if ord == Ordering::Equal {
+                ord = self.name_utf16_len.cmp(&other.name_utf16_len);
+            }
+            if ord == Ordering::Equal && !self.scope_path.is_empty() {
+                ord = self.out_of_scope_rank.cmp(&other.out_of_scope_rank);
+            }
+            if ord == Ordering::Equal {
+                ord = self.folder_utf16_len.cmp(&other.folder_utf16_len);
+            }
+            if ord != Ordering::Equal {
+                return if self.descending { ord.reverse() } else { ord };
+            }
+            let by_name =
+                compare_ordinal(&self.result.candidate.name, &other.result.candidate.name);
+            if by_name != Ordering::Equal {
+                return by_name;
+            }
+            let by_folder = compare_ordinal(
+                &self.result.candidate.folder,
+                &other.result.candidate.folder,
+            );
+            if by_folder != Ordering::Equal {
+                return by_folder;
+            }
+            let by_vol = self
+                .result
+                .candidate
+                .volume_id
+                .cmp(&other.result.candidate.volume_id);
+            if by_vol != Ordering::Equal {
+                return by_vol;
+            }
+            return self.result.candidate.id.cmp(&other.result.candidate.id);
+        }
         result_cmp(
             &self.result,
             &other.result,
@@ -558,6 +630,7 @@ pub struct SearchAccumulator<'a> {
     diagnostics: Option<&'a mut SearchDiagnostics>,
     folder_needed_for_evaluation: bool,
     scope_path_arc: Arc<str>,
+    primary_needle: Option<AsciiFoldNeedle>,
     heap: BinaryHeap<HeapItem>,
     unbounded: Vec<SearchResult>,
     response: SearchResponse,
@@ -573,12 +646,18 @@ impl<'a> SearchAccumulator<'a> {
         let folder_needed =
             request.scope != SearchScope::AllIndexedLocations || request.query.requires_folder;
         let scope_path_arc: Arc<str> = Arc::from(request.scope_path.as_str());
+        let primary_needle = if request.query.primary_term.is_empty() {
+            None
+        } else {
+            Some(AsciiFoldNeedle::new(&request.query.primary_term))
+        };
         Self {
             request,
             cancelled,
             diagnostics,
             folder_needed_for_evaluation: folder_needed,
             scope_path_arc,
+            primary_needle,
             heap: BinaryHeap::new(),
             unbounded: Vec::new(),
             response: SearchResponse::default(),
@@ -630,8 +709,10 @@ impl<'a> SearchAccumulator<'a> {
         let descending = self.request.descending;
         let admit = match self.request.sort_field {
             SortField::Relevance => {
-                let cand_tier =
-                    classify_match_view(candidate.name, &self.request.query.primary_term);
+                let cand_tier = match &self.primary_needle {
+                    Some(needle) => classify_match_view_with_needle(candidate.name, needle),
+                    None => MatchTier::Substring,
+                };
                 let tier_diff = (cand_tier as i32) - (worst.tier as i32);
                 if tier_diff != 0 {
                     if descending {
@@ -640,8 +721,8 @@ impl<'a> SearchAccumulator<'a> {
                         tier_diff <= 0
                     }
                 } else {
-                    let worst_noise = folder_noise_penalty(&worst.candidate.folder);
-                    let worst_name_len = utf16_len(&worst.candidate.name);
+                    let worst_noise = worst_item.noise_penalty;
+                    let worst_name_len = worst_item.name_utf16_len;
                     if !descending {
                         if worst_noise > 0 {
                             true
@@ -778,12 +859,12 @@ impl<'a> SearchAccumulator<'a> {
             diag.matched_rows += 1;
         }
         if self.request.max_results != 0 {
-            self.heap.push(HeapItem {
+            self.heap.push(HeapItem::new(
                 result,
-                field: self.request.sort_field,
-                descending: self.request.descending,
-                scope_path: Arc::clone(&self.scope_path_arc),
-            });
+                self.request.sort_field,
+                self.request.descending,
+                Arc::clone(&self.scope_path_arc),
+            ));
             if self.heap.len() > self.request.max_results {
                 let _ = self.heap.pop();
                 self.response.truncated = true;
@@ -950,12 +1031,12 @@ pub fn execute_search_views(
             diag.matched_row_handling_ms += t0.elapsed().as_secs_f64() * 1000.0;
         }
         if request.max_results != 0 {
-            heap.push(HeapItem {
+            heap.push(HeapItem::new(
                 result,
-                field: request.sort_field,
-                descending: request.descending,
-                scope_path: Arc::clone(&scope_path_arc),
-            });
+                request.sort_field,
+                request.descending,
+                Arc::clone(&scope_path_arc),
+            ));
             if heap.len() > request.max_results {
                 let _ = heap.pop();
                 response.truncated = true;

@@ -36,22 +36,67 @@ pub fn fold_ascii_u16(units: &[u16]) -> Vec<u16> {
 /// Compares two UTF-16 slices using Win32 `CompareStringOrdinal(..., TRUE)`.
 #[must_use]
 pub fn compare_ordinal_u16(left: &[u16], right: &[u16]) -> Ordering {
-    win32::compare_string_ordinal(left, right, true)
+    let min_len = left.len().min(right.len());
+    for i in 0..min_len {
+        let lu = left[i];
+        let ru = right[i];
+        if lu <= 0x7f && ru <= 0x7f {
+            let a = (lu as u8).to_ascii_uppercase();
+            let b = (ru as u8).to_ascii_uppercase();
+            if a != b {
+                return a.cmp(&b);
+            }
+        } else {
+            return win32::compare_string_ordinal(&left[i..], &right[i..], true);
+        }
+    }
+    left.len().cmp(&right.len())
 }
 
 /// Compares a UTF-16 slice against a UTF-8 string using Win32 `CompareStringOrdinal(..., TRUE)`.
 #[must_use]
 pub fn compare_ordinal_u16_str(left: &[u16], right: &str) -> Ordering {
-    let right_u16: Vec<u16> = right.encode_utf16().collect();
-    win32::compare_string_ordinal(left, &right_u16, true)
+    let rb = right.as_bytes();
+    let min_len = left.len().min(rb.len());
+    for i in 0..min_len {
+        let lu = left[i];
+        let ru = rb[i];
+        if lu <= 0x7f && ru <= 0x7f {
+            let a = (lu as u8).to_ascii_uppercase();
+            let b = ru.to_ascii_uppercase();
+            if a != b {
+                return a.cmp(&b);
+            }
+        } else {
+            let right_u16: Vec<u16> = right[i..].encode_utf16().collect();
+            return win32::compare_string_ordinal(&left[i..], &right_u16, true);
+        }
+    }
+    left.len().cmp(&rb.len())
 }
 
 /// Compares two UTF-8 strings using Win32 `CompareStringOrdinal(..., TRUE)`.
 #[must_use]
 pub fn compare_ordinal(left: &str, right: &str) -> Ordering {
-    let left_u16: Vec<u16> = left.encode_utf16().collect();
-    let right_u16: Vec<u16> = right.encode_utf16().collect();
-    win32::compare_string_ordinal(&left_u16, &right_u16, true)
+    let lb = left.as_bytes();
+    let rb = right.as_bytes();
+    let min_len = lb.len().min(rb.len());
+    for i in 0..min_len {
+        let lu = lb[i];
+        let ru = rb[i];
+        if lu <= 0x7f && ru <= 0x7f {
+            let a = lu.to_ascii_uppercase();
+            let b = ru.to_ascii_uppercase();
+            if a != b {
+                return a.cmp(&b);
+            }
+        } else {
+            let left_u16: Vec<u16> = left[i..].encode_utf16().collect();
+            let right_u16: Vec<u16> = right[i..].encode_utf16().collect();
+            return win32::compare_string_ordinal(&left_u16, &right_u16, true);
+        }
+    }
+    lb.len().cmp(&rb.len())
 }
 
 /// Returns `true` if two UTF-16 slices are ordinally equal (case-insensitive).
@@ -110,12 +155,19 @@ pub fn ordinal_contains_u16(haystack: &[u16], needle: &[u16]) -> bool {
         return false;
     }
     if is_ascii_u16(haystack) && is_ascii_u16(needle) {
-        let folded_needle: Vec<u8> = needle.iter().map(|&u| fold_ascii_byte(u as u8)).collect();
-        return haystack.windows(folded_needle.len()).any(|win| {
-            win.iter()
-                .zip(folded_needle.iter())
-                .all(|(&h, &n)| fold_ascii_byte(h as u8) == n)
-        });
+        let first = fold_ascii_u16_unit(needle[0]);
+        let nlen = needle.len();
+        for i in 0..=haystack.len() - nlen {
+            if fold_ascii_u16_unit(haystack[i]) == first
+                && haystack[i + 1..i + nlen]
+                    .iter()
+                    .zip(&needle[1..])
+                    .all(|(&h, &n)| fold_ascii_u16_unit(h) == fold_ascii_u16_unit(n))
+            {
+                return true;
+            }
+        }
+        return false;
     }
     for i in 0..=haystack.len() - needle.len() {
         if win32::compare_string_ordinal(&haystack[i..i + needle.len()], needle, true)
@@ -203,13 +255,14 @@ fn choose_ascii_anchor(folded: &[u8]) -> usize {
     anchor
 }
 
-fn build_ascii_shifts(folded: &[u8]) -> [usize; 128] {
-    let mut shifts = [folded.len(); 128];
+fn build_ascii_shifts(folded: &[u8]) -> [u8; 128] {
+    let default_shift = folded.len().min(usize::from(u8::MAX)) as u8;
+    let mut shifts = [default_shift; 128];
     if folded.len() < 2 {
         return shifts;
     }
     for (idx, &ch) in folded[..folded.len() - 1].iter().enumerate() {
-        let shift = folded.len() - 1 - idx;
+        let shift = (folded.len() - 1 - idx).min(usize::from(u8::MAX)) as u8;
         shifts[usize::from(ch)] = shift;
         if ch.is_ascii_lowercase() {
             shifts[usize::from(ch - (b'a' - b'A'))] = shift;
@@ -229,7 +282,7 @@ pub struct AsciiFoldNeedle {
     pub folded: Vec<u8>,
     pub anchor: u8,
     pub anchor_index: usize,
-    pub shifts: [usize; 128],
+    pub shifts: [u8; 128],
 }
 
 impl AsciiFoldNeedle {
@@ -340,7 +393,7 @@ fn anchor_contains_bytes(haystack: &[u8], folded: &[u8], anchor: u8, anchor_inde
     false
 }
 
-fn bmh_contains_bytes(haystack: &[u8], folded: &[u8], shifts: &[usize; 128]) -> bool {
+fn bmh_contains_bytes(haystack: &[u8], folded: &[u8], shifts: &[u8; 128]) -> bool {
     if folded.is_empty() {
         return true;
     }
@@ -363,7 +416,7 @@ fn bmh_contains_bytes(haystack: &[u8], folded: &[u8], shifts: &[usize; 128]) -> 
             }
         }
         pos += if (raw_tail as usize) < shifts.len() {
-            shifts[usize::from(raw_tail)]
+            usize::from(shifts[usize::from(raw_tail)])
         } else {
             folded.len()
         };
@@ -398,7 +451,7 @@ fn anchor_contains_u16(haystack: &[u16], folded: &[u8], anchor: u8, anchor_index
     false
 }
 
-fn bmh_contains_u16(haystack: &[u16], folded: &[u8], shifts: &[usize; 128]) -> bool {
+fn bmh_contains_u16(haystack: &[u16], folded: &[u8], shifts: &[u8; 128]) -> bool {
     if folded.is_empty() {
         return true;
     }
@@ -422,7 +475,7 @@ fn bmh_contains_u16(haystack: &[u16], folded: &[u8], shifts: &[usize; 128]) -> b
         }
         let raw_idx = usize::from(raw_tail);
         pos += if raw_idx < shifts.len() {
-            shifts[raw_idx]
+            usize::from(shifts[raw_idx])
         } else {
             folded.len()
         };
@@ -736,5 +789,68 @@ mod tests {
         expected.sort_unstable();
         assert_eq!(tris, expected);
         assert!(extract_trigrams("ab").is_empty());
+    }
+
+    #[test]
+    fn compare_ordinal_ascii_fast_path_matches_win32_exhaustively() {
+        // Exhaustive 128x128 single-character parity with Win32 CompareStringOrdinal.
+        for a in 0u8..128u8 {
+            let sa = [a];
+            let a_str = std::str::from_utf8(&sa).expect("ascii");
+            let a_u16 = [u16::from(a)];
+            for b in 0u8..128u8 {
+                let sb = [b];
+                let b_str = std::str::from_utf8(&sb).expect("ascii");
+                let b_u16 = [u16::from(b)];
+                let expected = win32::compare_string_ordinal(&a_u16, &b_u16, true);
+                assert_eq!(
+                    compare_ordinal(a_str, b_str),
+                    expected,
+                    "str mismatch for {a:#x} vs {b:#x}"
+                );
+                assert_eq!(
+                    compare_ordinal_u16(&a_u16, &b_u16),
+                    expected,
+                    "u16 mismatch for {a:#x} vs {b:#x}"
+                );
+                assert_eq!(
+                    compare_ordinal_u16_str(&a_u16, b_str),
+                    expected,
+                    "u16_str mismatch for {a:#x} vs {b:#x}"
+                );
+            }
+        }
+
+        // Verify uppercase order around [\]^_` vs a-z.
+        assert_eq!(compare_ordinal("a", "_"), Ordering::Less);
+        assert_eq!(compare_ordinal("z", "["), Ordering::Less);
+        assert_eq!(compare_ordinal("file_a", "file[a"), Ordering::Greater);
+
+        // Verify mixed ASCII prefix + non-ASCII suffix parity.
+        for &(l, r) in &[
+            ("abc_café", "ABC_CAFÉ"),
+            ("abc_café", "abc_cafe"),
+            ("abc", "abc_café"),
+            ("abc_café", "abc"),
+        ] {
+            let l_u16: Vec<u16> = l.encode_utf16().collect();
+            let r_u16: Vec<u16> = r.encode_utf16().collect();
+            let expected = win32::compare_string_ordinal(&l_u16, &r_u16, true);
+            assert_eq!(compare_ordinal(l, r), expected);
+            assert_eq!(compare_ordinal_u16(&l_u16, &r_u16), expected);
+            assert_eq!(compare_ordinal_u16_str(&l_u16, r), expected);
+        }
+
+        // Verify BMH needle > 255 bytes (clamped u8 shift table).
+        let long_needle_str = format!("{}Z", "a".repeat(280));
+        let long_hay_match = format!("prefix_{}z_suffix", "A".repeat(280));
+        let long_hay_miss = format!("prefix_{}y_suffix", "A".repeat(280));
+        let needle = prepare_ascii_fold_needle(&long_needle_str);
+        assert!(needle.contains(&long_hay_match));
+        assert!(!needle.contains(&long_hay_miss));
+        let hay_match_u16: Vec<u16> = long_hay_match.encode_utf16().collect();
+        let hay_miss_u16: Vec<u16> = long_hay_miss.encode_utf16().collect();
+        assert!(needle.contains_u16(&hay_match_u16, true));
+        assert!(!needle.contains_u16(&hay_miss_u16, true));
     }
 }
