@@ -215,6 +215,44 @@ const fn make_rect_f(x1: f64, y1: f64, x2: f64, y2: f64) -> RectF {
     RectF::new(x1 as f32, y1 as f32, x2 as f32, y2 as f32)
 }
 
+trait BgraPixel: Copy {
+    fn from_bgra_u32(v: u32) -> Self;
+    fn from_rgb_opaque(r: u8, g: u8, b: u8) -> Self;
+}
+
+impl BgraPixel for u32 {
+    #[inline]
+    fn from_bgra_u32(v: u32) -> Self {
+        v
+    }
+
+    #[inline]
+    fn from_rgb_opaque(r: u8, g: u8, b: u8) -> Self {
+        0xFF00_0000 | (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b)
+    }
+}
+
+impl BgraPixel for [u8; 4] {
+    #[inline]
+    fn from_bgra_u32(v: u32) -> Self {
+        v.to_le_bytes()
+    }
+
+    #[inline]
+    fn from_rgb_opaque(r: u8, g: u8, b: u8) -> Self {
+        [b, g, r, 0xFF]
+    }
+}
+
+/// Fast 1/sqrt(x) for positive finite `x >= 1.0` using Quake III bitseed + 1 Newton-Raphson step
+/// (relative error < 0.0017, yielding <= 1 LSB error on 8-bit quantized cushion intensities).
+#[inline(always)]
+fn fast_inv_sqrt(x: f32) -> f32 {
+    let half_x = 0.5 * x;
+    let y = f32::from_bits(0x5f37_59df - (x.to_bits() >> 1));
+    y * (1.5 - half_x * y * y)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CushionTreemap {
     width: f32,
@@ -222,14 +260,18 @@ pub struct CushionTreemap {
     root_node_idx: u32,
     total_bytes: u64,
     leaf_tiles: Vec<TreemapLeafTile>,
+    leaf_rects: Vec<RectF>,
     folder_regions: Vec<TreemapFolderRegion>,
     grid_offsets: Vec<u32>,
     grid_tile_indices: Vec<u32>,
+    grid_tile_ranges: Vec<u32>,
+    grid_write_cursor: Vec<u32>,
+    layout_scratch: Vec<ChildWeight>,
 }
 
 impl CushionTreemap {
-    const GRID_COLS: u32 = 64;
-    const GRID_ROWS: u32 = 64;
+    const GRID_COLS: u32 = 128;
+    const GRID_ROWS: u32 = 128;
 
     #[must_use]
     pub fn new() -> Self {
@@ -356,9 +398,11 @@ impl CushionTreemap {
 
     pub fn build_layout(&mut self, tree: &StorageTree, options: &TreemapLayoutOptions) {
         self.leaf_tiles.clear();
+        self.leaf_rects.clear();
         self.folder_regions.clear();
         self.grid_offsets.clear();
         self.grid_tile_indices.clear();
+        self.layout_scratch.clear();
 
         self.width = if options.width.is_finite() {
             options.width.max(0.0)
@@ -511,7 +555,8 @@ impl CushionTreemap {
             return;
         }
 
-        let mut items = Vec::with_capacity(count);
+        let scratch_base = self.layout_scratch.len();
+        self.layout_scratch.reserve(count);
         let mut total_weight = 0.0f64;
         let mut already_sorted = true;
         let mut prev_weight = f64::MAX;
@@ -527,14 +572,16 @@ impl CushionTreemap {
             }
             prev_weight = wt;
             total_weight += wt;
-            items.push(ChildWeight {
+            self.layout_scratch.push(ChildWeight {
                 node_idx: c as u32,
                 bytes: b,
                 weight: wt,
             });
         }
 
-        if items.is_empty() || total_weight <= 0.0 || cw <= 0.0 || ch <= 0.0 {
+        let n = self.layout_scratch.len() - scratch_base;
+        if n == 0 || total_weight <= 0.0 || cw <= 0.0 || ch <= 0.0 {
+            self.layout_scratch.truncate(scratch_base);
             let own_bytes = tree.metric_bytes(dir_node_idx, options.use_allocated_bytes);
             if own_bytes > 0 && w > 0.0 && h > 0.0 {
                 self.leaf_tiles.push(TreemapLeafTile {
@@ -557,7 +604,7 @@ impl CushionTreemap {
         }
 
         if !already_sorted {
-            items.sort_by(|a, b| {
+            self.layout_scratch[scratch_base..].sort_unstable_by(|a, b| {
                 b.bytes
                     .cmp(&a.bytes)
                     .then_with(|| a.node_idx.cmp(&b.node_idx))
@@ -573,19 +620,19 @@ impl CushionTreemap {
         };
 
         let mut idx = 0usize;
-        let n = items.len();
         let mut remaining_weight = total_weight;
 
         while idx < n && cw > 0.0 && ch > 0.0 && remaining_weight > 0.0 {
             let rem_area = cw * ch;
             let area_per_byte = rem_area / remaining_weight;
-            let largest_remaining_area = items[idx].weight * area_per_byte;
+            let first_item = self.layout_scratch[scratch_base + idx];
+            let largest_remaining_area = first_item.weight * area_per_byte;
             if cw < min_dim
                 || ch < min_dim
                 || rem_area < min_area
                 || (largest_remaining_area < 1.5 && (n - idx) > 1)
             {
-                let tail_bytes: u64 = items[idx..n]
+                let tail_bytes: u64 = self.layout_scratch[scratch_base + idx..scratch_base + n]
                     .iter()
                     .map(|it| it.bytes)
                     .fold(0u64, u64::saturating_add);
@@ -610,15 +657,16 @@ impl CushionTreemap {
             }
 
             let short_side = cw.min(ch);
-            let mut row_weight = items[idx].weight;
-            let mut row_area = items[idx].weight * area_per_byte;
+            let mut row_weight = first_item.weight;
+            let mut row_area = first_item.weight * area_per_byte;
             let max_item_area = row_area;
             let mut current_worst =
                 worst_aspect_ratio(row_area, max_item_area, row_area, short_side);
 
             let mut row_end = idx + 1;
             while row_end < n {
-                let next_item_area = items[row_end].weight * area_per_byte;
+                let next_w = self.layout_scratch[scratch_base + row_end].weight;
+                let next_item_area = next_w * area_per_byte;
                 if next_item_area < 0.75 {
                     break;
                 }
@@ -626,7 +674,7 @@ impl CushionTreemap {
                 let next_worst =
                     worst_aspect_ratio(next_row_area, max_item_area, next_item_area, short_side);
                 if next_worst <= current_worst {
-                    row_weight += items[row_end].weight;
+                    row_weight += next_w;
                     row_area = next_row_area;
                     current_worst = next_worst;
                     row_end += 1;
@@ -645,7 +693,8 @@ impl CushionTreemap {
                 let mut cursor_y = cy;
                 let end_y = cy + ch;
 
-                for (k, &item) in items.iter().enumerate().take(row_end).skip(idx) {
+                for k in idx..row_end {
+                    let item = self.layout_scratch[scratch_base + k];
                     let item_h = if k + 1 == row_end {
                         end_y - cursor_y
                     } else if row_weight > 0.0 {
@@ -696,7 +745,8 @@ impl CushionTreemap {
                 let mut cursor_x = cx;
                 let end_x = cx + cw;
 
-                for (k, &item) in items.iter().enumerate().take(row_end).skip(idx) {
+                for k in idx..row_end {
+                    let item = self.layout_scratch[scratch_base + k];
                     let item_w = if k + 1 == row_end {
                         end_x - cursor_x
                     } else if row_weight > 0.0 {
@@ -743,6 +793,7 @@ impl CushionTreemap {
             remaining_weight = (remaining_weight - row_weight).max(0.0);
             idx = row_end;
         }
+        self.layout_scratch.truncate(scratch_base);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -813,25 +864,34 @@ impl CushionTreemap {
         self.grid_offsets.clear();
         self.grid_offsets.resize(cell_count + 1, 0);
         self.grid_tile_indices.clear();
+        self.leaf_rects.clear();
 
         if self.leaf_tiles.is_empty() || self.width <= 0.0 || self.height <= 0.0 {
             return;
         }
 
-        let cell_range = |r: &RectF| -> (u32, u32, u32, u32) {
-            let gx0 = ((r.left / self.width) * Self::GRID_COLS as f32).floor() as i32;
-            let gy0 = ((r.top / self.height) * Self::GRID_ROWS as f32).floor() as i32;
-            let gx1 = ((r.right / self.width) * Self::GRID_COLS as f32).floor() as i32;
-            let gy1 = ((r.bottom / self.height) * Self::GRID_ROWS as f32).floor() as i32;
-            let x0 = gx0.clamp(0, Self::GRID_COLS as i32 - 1) as u32;
-            let y0 = gy0.clamp(0, Self::GRID_ROWS as i32 - 1) as u32;
-            let x1 = gx1.clamp(0, Self::GRID_COLS as i32 - 1).max(x0 as i32) as u32;
-            let y1 = gy1.clamp(0, Self::GRID_ROWS as i32 - 1).max(y0 as i32) as u32;
-            (x0, y0, x1, y1)
-        };
+        let scale_x = Self::GRID_COLS as f32 / self.width;
+        let scale_y = Self::GRID_ROWS as f32 / self.height;
+        let max_col = Self::GRID_COLS as i32 - 1;
+        let max_row = Self::GRID_ROWS as i32 - 1;
+
+        self.leaf_rects.reserve(self.leaf_tiles.len());
+        self.grid_tile_ranges.clear();
+        self.grid_tile_ranges.reserve(self.leaf_tiles.len());
 
         for tile in &self.leaf_tiles {
-            let (x0, y0, x1, y1) = cell_range(&tile.rect);
+            let r = tile.rect;
+            self.leaf_rects.push(r);
+            let gx0 = (r.left * scale_x).floor() as i32;
+            let gy0 = (r.top * scale_y).floor() as i32;
+            let gx1 = (r.right * scale_x).floor() as i32;
+            let gy1 = (r.bottom * scale_y).floor() as i32;
+            let x0 = gx0.clamp(0, max_col) as u32;
+            let y0 = gy0.clamp(0, max_row) as u32;
+            let x1 = gx1.clamp(0, max_col).max(x0 as i32) as u32;
+            let y1 = gy1.clamp(0, max_row).max(y0 as i32) as u32;
+            self.grid_tile_ranges
+                .push(x0 | (y0 << 8) | (x1 << 16) | (y1 << 24));
             for gy in y0..=y1 {
                 let row_base = gy * Self::GRID_COLS;
                 for gx in x0..=x1 {
@@ -846,17 +906,22 @@ impl CushionTreemap {
 
         self.grid_tile_indices
             .resize(self.grid_offsets[cell_count] as usize, 0);
-        let mut write_cursor = self.grid_offsets[..cell_count].to_vec();
+        self.grid_write_cursor.clear();
+        self.grid_write_cursor
+            .extend_from_slice(&self.grid_offsets[..cell_count]);
 
-        for (ti, tile) in self.leaf_tiles.iter().enumerate() {
-            let (x0, y0, x1, y1) = cell_range(&tile.rect);
+        for (ti, &packed) in self.grid_tile_ranges.iter().enumerate() {
+            let x0 = packed & 0xFF;
+            let y0 = (packed >> 8) & 0xFF;
+            let x1 = (packed >> 16) & 0xFF;
+            let y1 = (packed >> 24) & 0xFF;
             for gy in y0..=y1 {
                 let row_base = gy * Self::GRID_COLS;
                 for gx in x0..=x1 {
                     let cell = (row_base + gx) as usize;
-                    let slot = write_cursor[cell] as usize;
+                    let slot = self.grid_write_cursor[cell] as usize;
                     self.grid_tile_indices[slot] = ti as u32;
-                    write_cursor[cell] += 1;
+                    self.grid_write_cursor[cell] += 1;
                 }
             }
         }
@@ -876,8 +941,44 @@ impl CushionTreemap {
         let out_width = w_int as u32;
         let out_height = h_int as u32;
         let pixel_count = (out_width as usize) * (out_height as usize);
+        let canvas_bg = Self::canvas_bg_u32(options.dark_theme);
+        let mut out_bgra = vec![canvas_bg; pixel_count];
+        self.render_into_pixels(tree, options, out_width, out_height, &mut out_bgra);
+        (out_bgra, out_width, out_height)
+    }
 
-        let canvas_bg = if options.dark_theme {
+    /// Rasterizes directly into a reusable premultiplied BGRA8 byte buffer without
+    /// allocating an intermediate `Vec<u32>`.
+    pub fn render_into_bgra_bytes(
+        &self,
+        tree: &StorageTree,
+        options: &TreemapLayoutOptions,
+        out: &mut Vec<u8>,
+    ) -> (u32, u32) {
+        let w_int = self.width.round() as i32;
+        let h_int = self.height.round() as i32;
+        if w_int <= 0 || h_int <= 0 || w_int > 16384 || h_int > 16384 {
+            out.clear();
+            return (0, 0);
+        }
+
+        let out_width = w_int as u32;
+        let out_height = h_int as u32;
+        let pixel_count = (out_width as usize) * (out_height as usize);
+        let byte_len = pixel_count * 4;
+        if out.len() != byte_len {
+            out.resize(byte_len, 0);
+        }
+        let bg = <[u8; 4]>::from_bgra_u32(Self::canvas_bg_u32(options.dark_theme));
+        let (pixels, _) = out.as_chunks_mut::<4>();
+        pixels.fill(bg);
+        self.render_into_pixels(tree, options, out_width, out_height, pixels);
+        (out_width, out_height)
+    }
+
+    #[inline]
+    fn canvas_bg_u32(dark_theme: bool) -> u32 {
+        if dark_theme {
             Self::pack_bgra_premultiplied(
                 0x12 as f32 / 255.0,
                 0x15 as f32 / 255.0,
@@ -891,11 +992,50 @@ impl CushionTreemap {
                 0xFB as f32 / 255.0,
                 1.0,
             )
-        };
-        let mut out_bgra = vec![canvas_bg; pixel_count];
+        }
+    }
+
+    #[inline]
+    fn apply_spotlight_and_scale(
+        mut color: ColorF,
+        spotlight_active: bool,
+        matches: bool,
+        dim_bg_r: f32,
+        dim_bg_g: f32,
+        dim_bg_b: f32,
+    ) -> [f32; 3] {
+        if spotlight_active {
+            if matches {
+                color.r = (color.r * 1.12).min(1.0);
+                color.g = (color.g * 1.12).min(1.0);
+                color.b = (color.b * 1.12).min(1.0);
+            } else {
+                let luma = 0.299 * color.r + 0.587 * color.g + 0.114 * color.b;
+                let desat_r = color.r * 0.55 + luma * 0.45;
+                let desat_g = color.g * 0.55 + luma * 0.45;
+                let desat_b = color.b * 0.55 + luma * 0.45;
+                color.r = desat_r * 0.25 + dim_bg_r * 0.12;
+                color.g = desat_g * 0.25 + dim_bg_g * 0.12;
+                color.b = desat_b * 0.25 + dim_bg_b * 0.12;
+            }
+        }
+        [color.r * 255.0, color.g * 255.0, color.b * 255.0]
+    }
+
+    fn render_into_pixels<P: BgraPixel>(
+        &self,
+        tree: &StorageTree,
+        options: &TreemapLayoutOptions,
+        out_width: u32,
+        out_height: u32,
+        out_bgra: &mut [P],
+    ) {
+        let w_int = out_width as i32;
+        let h_int = out_height as i32;
+        let width_usize = out_width as usize;
 
         if options.show_folder_headers && !self.folder_regions.is_empty() {
-            let header_fill = if options.dark_theme {
+            let header_fill = P::from_bgra_u32(if options.dark_theme {
                 Self::pack_bgra_premultiplied(
                     0x1F as f32 / 255.0,
                     0x25 as f32 / 255.0,
@@ -909,8 +1049,8 @@ impl CushionTreemap {
                     0xF5 as f32 / 255.0,
                     1.0,
                 )
-            };
-            let header_border = if options.dark_theme {
+            });
+            let header_border = P::from_bgra_u32(if options.dark_theme {
                 Self::pack_bgra_premultiplied(
                     0x2F as f32 / 255.0,
                     0x38 as f32 / 255.0,
@@ -924,27 +1064,28 @@ impl CushionTreemap {
                     0xE1 as f32 / 255.0,
                     1.0,
                 )
-            };
+            });
             for reg in &self.folder_regions {
                 if reg.header_rect.right <= reg.header_rect.left
                     || reg.header_rect.bottom <= reg.header_rect.top
                 {
                     continue;
                 }
-                let x0 = (reg.header_rect.left.floor() as i32).clamp(0, w_int);
+                let x0 = (reg.header_rect.left.floor() as i32).clamp(0, w_int) as usize;
                 let y0 = (reg.header_rect.top.floor() as i32).clamp(0, h_int);
-                let x1 = (reg.header_rect.right.ceil() as i32).clamp(0, w_int);
+                let x1 = (reg.header_rect.right.ceil() as i32).clamp(0, w_int) as usize;
                 let y1 = (reg.header_rect.bottom.ceil() as i32).clamp(0, h_int);
+                if x1 <= x0 || y1 <= y0 {
+                    continue;
+                }
                 for py in y0..y1 {
-                    let row_start = (py as usize) * (out_width as usize);
+                    let row_start = (py as usize) * width_usize;
                     let col = if py + 1 == y1 {
                         header_border
                     } else {
                         header_fill
                     };
-                    for px in x0..x1 {
-                        out_bgra[row_start + px as usize] = col;
-                    }
+                    out_bgra[row_start + x0..row_start + x1].fill(col);
                 }
             }
         }
@@ -953,12 +1094,14 @@ impl CushionTreemap {
         const RAW_LY: f64 = -0.45;
         const RAW_LZ: f64 = 0.82;
         let inv_light_len = 1.0 / (RAW_LX * RAW_LX + RAW_LY * RAW_LY + RAW_LZ * RAW_LZ).sqrt();
-        let lx = RAW_LX * inv_light_len;
-        let ly = RAW_LY * inv_light_len;
-        let lz = RAW_LZ * inv_light_len;
+        let lx = (RAW_LX * inv_light_len) as f32;
+        let ly = (RAW_LY * inv_light_len) as f32;
+        let lz = (RAW_LZ * inv_light_len) as f32;
 
-        let ia = f64::from(options.ambient_light.clamp(0.05, 0.85));
-        let is_diff = f64::from(options.diffuse_light.clamp(0.10, 1.00));
+        let ia = options.ambient_light.clamp(0.05, 0.85);
+        let is_diff = options.diffuse_light.clamp(0.10, 1.00);
+        let ia_edge = ia * 0.88;
+        let is_diff_edge = is_diff * 0.88;
 
         let spotlight_ext = options.highlight_ext_id != 0;
         let spotlight_cat = !spotlight_ext
@@ -982,6 +1125,49 @@ impl CushionTreemap {
             0xF3 as f32 / 255.0
         };
 
+        // Precompute per-category palettes and lazy per-ext_id LUT once per render pass.
+        let agg_rgb = Self::apply_spotlight_and_scale(
+            ColorF::from_rgb(if options.dark_theme {
+                0x4E5968
+            } else {
+                0x9BA7B6
+            }),
+            spotlight_active,
+            false,
+            dim_bg_r,
+            dim_bg_g,
+            dim_bg_b,
+        );
+        let dir_cat_rgb: [[f32; 3]; K_STORAGE_CATEGORY_COUNT] = std::array::from_fn(|c| {
+            let base = Self::category_color(c as u8, options.dark_theme, options.colorblind_safe);
+            Self::apply_spotlight_and_scale(
+                base,
+                spotlight_active,
+                false,
+                dim_bg_r,
+                dim_bg_g,
+                dim_bg_b,
+            )
+        });
+        let file_no_ext_cat_rgb: [[f32; 3]; K_STORAGE_CATEGORY_COUNT] = std::array::from_fn(|c| {
+            let base = Self::category_color(c as u8, options.dark_theme, options.colorblind_safe);
+            let matches = spotlight_cat && c == options.highlight_category as usize;
+            Self::apply_spotlight_and_scale(
+                base,
+                spotlight_active,
+                matches,
+                dim_bg_r,
+                dim_bg_g,
+                dim_bg_b,
+            )
+        });
+
+        let mut ext_lut: Vec<(u8, [f32; 3])> = if options.colorblind_safe {
+            Vec::new()
+        } else {
+            vec![(u8::MAX, [0.0; 3]); tree.extensions.len()]
+        };
+
         for tile in &self.leaf_tiles {
             let x0 = (tile.rect.left.floor() as i32).clamp(0, w_int);
             let y0 = (tile.rect.top.floor() as i32).clamp(0, h_int);
@@ -991,93 +1177,134 @@ impl CushionTreemap {
                 continue;
             }
 
-            let ext_lower = if tile.is_dir {
-                ""
+            let [br, bg, bb] = if tile.is_aggregated {
+                agg_rgb
             } else {
-                tree.extension_of(tile.ext_id)
-            };
-            let mut base_color = if tile.is_aggregated {
-                ColorF::from_rgb(if options.dark_theme {
-                    0x4E5968
+                let cat_idx = if usize::from(tile.category_index) < K_STORAGE_CATEGORY_COUNT {
+                    usize::from(tile.category_index)
                 } else {
-                    0x9BA7B6
-                })
-            } else {
-                Self::extension_color(
-                    ext_lower,
-                    tile.category_index,
-                    options.dark_theme,
-                    options.colorblind_safe,
-                    options.color_by_extension,
-                )
-            };
-
-            if spotlight_active {
-                let matches = if spotlight_ext {
-                    !tile.is_dir && !tile.is_aggregated && tile.ext_id == options.highlight_ext_id
-                } else if spotlight_cat {
-                    !tile.is_dir
-                        && !tile.is_aggregated
-                        && tile.category_index == options.highlight_category as u8
-                } else {
-                    false
+                    usize::from(K_STORAGE_CATEGORY_OTHER)
                 };
-                if matches {
-                    base_color.r = (base_color.r * 1.12).min(1.0);
-                    base_color.g = (base_color.g * 1.12).min(1.0);
-                    base_color.b = (base_color.b * 1.12).min(1.0);
+                if tile.is_dir {
+                    dir_cat_rgb[cat_idx]
+                } else if tile.ext_id == 0 || options.colorblind_safe {
+                    if spotlight_ext {
+                        let base = Self::category_color(
+                            tile.category_index,
+                            options.dark_theme,
+                            options.colorblind_safe,
+                        );
+                        Self::apply_spotlight_and_scale(
+                            base,
+                            true,
+                            tile.ext_id == options.highlight_ext_id,
+                            dim_bg_r,
+                            dim_bg_g,
+                            dim_bg_b,
+                        )
+                    } else {
+                        file_no_ext_cat_rgb[cat_idx]
+                    }
                 } else {
-                    let luma = 0.299 * base_color.r + 0.587 * base_color.g + 0.114 * base_color.b;
-                    let desat_r = base_color.r * 0.55 + luma * 0.45;
-                    let desat_g = base_color.g * 0.55 + luma * 0.45;
-                    let desat_b = base_color.b * 0.55 + luma * 0.45;
-                    base_color.r = desat_r * 0.25 + dim_bg_r * 0.12;
-                    base_color.g = desat_g * 0.25 + dim_bg_g * 0.12;
-                    base_color.b = desat_b * 0.25 + dim_bg_b * 0.12;
+                    let eid = usize::from(tile.ext_id);
+                    if let Some(slot) = ext_lut.get_mut(eid)
+                        && slot.0 == tile.category_index
+                    {
+                        slot.1
+                    } else {
+                        let base = Self::extension_color(
+                            tree.extension_of(tile.ext_id),
+                            tile.category_index,
+                            options.dark_theme,
+                            false,
+                            options.color_by_extension,
+                        );
+                        let matches = if spotlight_ext {
+                            tile.ext_id == options.highlight_ext_id
+                        } else if spotlight_cat {
+                            tile.category_index == options.highlight_category as u8
+                        } else {
+                            false
+                        };
+                        let rgb = Self::apply_spotlight_and_scale(
+                            base,
+                            spotlight_active,
+                            matches,
+                            dim_bg_r,
+                            dim_bg_g,
+                            dim_bg_b,
+                        );
+                        if let Some(slot) = ext_lut.get_mut(eid)
+                            && slot.0 == u8::MAX
+                        {
+                            *slot = (tile.category_index, rgb);
+                        }
+                        rgb
+                    }
                 }
-            }
-
-            let br = f64::from(base_color.r) * 255.0;
-            let bg = f64::from(base_color.g) * 255.0;
-            let bb = f64::from(base_color.b) * 255.0;
+            };
 
             let CushionSurface { ax, bx, ay, by } = tile.cushion;
-            let dnx = -2.0 * ax;
-            let nx_start = -(2.0 * ax * (f64::from(x0) + 0.5) + bx);
+            let dnx = (-2.0 * ax) as f32;
+            let dny = (-2.0 * ay) as f32;
+            // Compute initial normal in f64 to avoid catastrophic cancellation at high coordinates.
+            let nx_start = (-(2.0 * ax * (f64::from(x0) + 0.5) + bx)) as f32;
+            let mut ny = (-(2.0 * ay * (f64::from(y0) + 0.5) + by)) as f32;
             let draw_edge_hairline = (x1 - x0 >= 4) && (y1 - y0 >= 4);
+            let x0_u = x0 as usize;
+            let x1_u = x1 as usize;
+            let span_len = x1_u - x0_u;
 
             for py in y0..y1 {
-                let ny = -(2.0 * ay * (f64::from(py) + 0.5) + by);
                 let ny2_plus_1 = ny * ny + 1.0;
                 let ny_ly_plus_lz = ny * ly + lz;
                 let bottom_edge = draw_edge_hairline && (py + 1 == y1);
-                let row_start = (py as usize) * (out_width as usize);
+                let row_start = (py as usize) * width_usize;
+                let row = &mut out_bgra[row_start + x0_u..row_start + x1_u];
                 let mut nx = nx_start;
 
-                for px in x0..x1 {
-                    let dot = nx * lx + ny_ly_plus_lz;
-                    let mut intensity = ia;
-                    if dot > 0.0 {
-                        let inv_len = 1.0 / (nx * nx + ny2_plus_1).sqrt();
-                        intensity += is_diff * (dot * inv_len);
+                if bottom_edge {
+                    for dst in row.iter_mut() {
+                        let dot = (nx * lx + ny_ly_plus_lz).max(0.0);
+                        let intensity = (ia_edge
+                            + is_diff_edge * (dot * fast_inv_sqrt(nx * nx + ny2_plus_1)))
+                        .min(1.08);
+                        let r = (br * intensity + 0.5).min(255.0) as u8;
+                        let g = (bg * intensity + 0.5).min(255.0) as u8;
+                        let b = (bb * intensity + 0.5).min(255.0) as u8;
+                        *dst = P::from_rgb_opaque(r, g, b);
+                        nx += dnx;
                     }
-                    if bottom_edge || (draw_edge_hairline && px + 1 == x1) {
-                        intensity *= 0.88;
+                } else {
+                    let inner_len = if draw_edge_hairline {
+                        span_len - 1
+                    } else {
+                        span_len
+                    };
+                    for dst in &mut row[..inner_len] {
+                        let dot = (nx * lx + ny_ly_plus_lz).max(0.0);
+                        let intensity =
+                            (ia + is_diff * (dot * fast_inv_sqrt(nx * nx + ny2_plus_1))).min(1.08);
+                        let r = (br * intensity + 0.5).min(255.0) as u8;
+                        let g = (bg * intensity + 0.5).min(255.0) as u8;
+                        let b = (bb * intensity + 0.5).min(255.0) as u8;
+                        *dst = P::from_rgb_opaque(r, g, b);
+                        nx += dnx;
                     }
-                    if intensity > 1.08 {
-                        intensity = 1.08;
+                    if draw_edge_hairline {
+                        let dot = (nx * lx + ny_ly_plus_lz).max(0.0);
+                        let intensity = (ia_edge
+                            + is_diff_edge * (dot * fast_inv_sqrt(nx * nx + ny2_plus_1)))
+                        .min(1.08);
+                        let r = (br * intensity + 0.5).min(255.0) as u8;
+                        let g = (bg * intensity + 0.5).min(255.0) as u8;
+                        let b = (bb * intensity + 0.5).min(255.0) as u8;
+                        row[inner_len] = P::from_rgb_opaque(r, g, b);
                     }
-                    let r = (br * intensity + 0.5).clamp(0.0, 255.0) as u32;
-                    let g = (bg * intensity + 0.5).clamp(0.0, 255.0) as u32;
-                    let b = (bb * intensity + 0.5).clamp(0.0, 255.0) as u32;
-                    out_bgra[row_start + px as usize] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
-
-                    nx += dnx;
                 }
+                ny += dny;
             }
         }
-
-        (out_bgra, out_width, out_height)
     }
 
     #[must_use]
@@ -1091,18 +1318,18 @@ impl CushionTreemap {
         {
             return TreemapHitResult::default();
         }
-        let gx = ((x / self.width) * Self::GRID_COLS as f32).floor() as i32;
-        let gy = ((y / self.height) * Self::GRID_ROWS as f32).floor() as i32;
-        let gx = gx.clamp(0, Self::GRID_COLS as i32 - 1) as u32;
-        let gy = gy.clamp(0, Self::GRID_ROWS as i32 - 1) as u32;
+        let scale_x = Self::GRID_COLS as f32 / self.width;
+        let scale_y = Self::GRID_ROWS as f32 / self.height;
+        let gx = ((x * scale_x).floor() as i32).clamp(0, Self::GRID_COLS as i32 - 1) as u32;
+        let gy = ((y * scale_y).floor() as i32).clamp(0, Self::GRID_ROWS as i32 - 1) as u32;
 
         let cell = (gy * Self::GRID_COLS + gx) as usize;
         let begin = self.grid_offsets[cell] as usize;
         let end = self.grid_offsets[cell + 1] as usize;
 
         for &ti in &self.grid_tile_indices[begin..end] {
-            let tile = &self.leaf_tiles[ti as usize];
-            if tile.rect.contains(x, y) {
+            if self.leaf_rects[ti as usize].contains(x, y) {
+                let tile = &self.leaf_tiles[ti as usize];
                 return TreemapHitResult {
                     hit: true,
                     tile_index: ti,
@@ -1137,5 +1364,83 @@ impl CushionTreemap {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::{K_STORAGE_FLAG_ALLOCATED_KNOWN, K_STORAGE_FLAG_DIR, StorageNode};
+
+    #[test]
+    fn render_into_bgra_bytes_matches_render_to_bgra_buffer_bit_for_bit() {
+        let mut tree = StorageTree::new();
+        tree.root_path = r"C:\".to_owned();
+        let (o0, l0) = tree.append_name("C:");
+        tree.nodes.push(StorageNode {
+            parent_idx: u32::MAX,
+            first_child_idx: 1,
+            child_count: 6,
+            name_offset: o0,
+            name_len: l0,
+            flags: K_STORAGE_FLAG_DIR | K_STORAGE_FLAG_ALLOCATED_KNOWN,
+            ..Default::default()
+        });
+        for (i, ext) in [".rs", ".mp4", ".png", ".pdf", ".zip", ""]
+            .iter()
+            .enumerate()
+        {
+            let name = format!("f_{i}{ext}");
+            let (off, len) = tree.append_name(&name);
+            let (ext_id, cat) = tree.intern_extension_for_name(&name);
+            tree.nodes.push(StorageNode {
+                parent_idx: 0,
+                name_offset: off,
+                name_len: len,
+                ext_id,
+                category_index: cat,
+                flags: K_STORAGE_FLAG_ALLOCATED_KNOWN,
+                logical_bytes: ((i + 1) as u64) * 100_000,
+                allocated_bytes: ((i + 1) as u64) * 102_400,
+                file_count: 1,
+                ..Default::default()
+            });
+        }
+        tree.finalize_rollups_at(false, 134_100_000_000_000_000);
+
+        let opts = TreemapLayoutOptions {
+            width: 320.0,
+            height: 200.0,
+            color_by_extension: true,
+            show_folder_headers: true,
+            ..Default::default()
+        };
+        let mut tm = CushionTreemap::new();
+        tm.build_layout(&tree, &opts);
+        let (u32_buf, w1, h1) = tm.render_to_bgra_buffer(&tree, &opts);
+        let mut byte_buf = Vec::new();
+        let (w2, h2) = tm.render_into_bgra_bytes(&tree, &opts, &mut byte_buf);
+        assert_eq!((w1, h1), (w2, h2));
+        assert_eq!(byte_buf.len(), u32_buf.len() * 4);
+        for (px_u32, chunk) in u32_buf.iter().zip(byte_buf.as_chunks::<4>().0.iter()) {
+            assert_eq!(px_u32.to_le_bytes(), *chunk);
+        }
+        // Hit test verifies spatial grid finds every leaf center.
+        for tile in tm.leaf_tiles() {
+            let cx = 0.5 * (tile.rect.left + tile.rect.right);
+            let cy = 0.5 * (tile.rect.top + tile.rect.bottom);
+            let hit = tm.hit_test(cx, cy);
+            assert!(hit.hit);
+            assert_eq!(hit.node_idx, tile.node_idx);
+        }
+
+        // Verify fast_inv_sqrt relative error is < 0.2% across the full cushion domain [1.0, 1e6].
+        for i in 0..1000u32 {
+            let x = 1.0f32 + (i as f32) * (i as f32) * 0.5;
+            let exact = 1.0 / f64::from(x).sqrt();
+            let approx = f64::from(fast_inv_sqrt(x));
+            let rel_err = (approx - exact).abs() / exact;
+            assert!(rel_err < 0.002, "x={x} rel_err={rel_err}");
+        }
     }
 }

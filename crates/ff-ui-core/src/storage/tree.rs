@@ -1,8 +1,35 @@
 //! Compact flat-arena storage tree (`StorageTree.h/.cpp`).
 
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Default)]
+struct FastExtHasher(u64);
+
+impl Hasher for FastExtHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            let word = u64::from_ne_bytes(chunk);
+            h = (h.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        for &b in rem {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        self.0 = h;
+    }
+}
+
+type FastExtMap = HashMap<String, u16, BuildHasherDefault<FastExtHasher>>;
 
 pub const K_STORAGE_FLAG_DIR: u8 = 1 << 0;
 pub const K_STORAGE_FLAG_CLOUD_PLACEHOLDER: u8 = 1 << 1;
@@ -449,12 +476,13 @@ impl PartialOrd for RankedNode {
     }
 }
 
+#[inline]
 fn push_top_k(heap: &mut BinaryHeap<RankedNode>, limit: usize, candidate: RankedNode) {
     if heap.len() < limit {
         heap.push(candidate);
         return;
     }
-    if let Some(&top) = heap.peek() {
+    if let Some(mut top) = heap.peek_mut() {
         let better = (candidate.primary_bytes > top.primary_bytes)
             || (candidate.primary_bytes == top.primary_bytes
                 && candidate.logical_bytes > top.logical_bytes)
@@ -462,8 +490,7 @@ fn push_top_k(heap: &mut BinaryHeap<RankedNode>, limit: usize, candidate: Ranked
                 && candidate.logical_bytes == top.logical_bytes
                 && candidate.node_idx < top.node_idx);
         if better {
-            heap.pop();
-            heap.push(candidate);
+            *top = candidate;
         }
     }
 }
@@ -485,6 +512,7 @@ pub struct StorageTree {
     pub nodes: Vec<StorageNode>,
     pub name_pool: Vec<u16>,
     pub extensions: Vec<String>,
+    ext_map: FastExtMap,
     pub extension_breakdown: Vec<ExtensionSummary>,
     pub category_breakdown: Vec<CategorySummary>,
     pub top_largest_files: Vec<u32>,
@@ -593,34 +621,149 @@ impl StorageTree {
             .map_or("", String::as_str)
     }
 
-    pub fn append_name(&mut self, name: &str) -> (u32, u16) {
-        let units: Vec<u16> = name.encode_utf16().collect();
+    pub fn append_name_u16(&mut self, units: &[u16]) -> (u32, u16) {
         let max_len = units.len().min(u16::MAX as usize);
         if max_len == 0 || self.name_pool.len() > (u32::MAX as usize).saturating_sub(max_len) {
             return (0, 0);
         }
         let offset = self.name_pool.len() as u32;
-        let len = max_len as u16;
         self.name_pool.extend_from_slice(&units[..max_len]);
-        (offset, len)
+        (offset, max_len as u16)
+    }
+
+    pub fn append_name(&mut self, name: &str) -> (u32, u16) {
+        if name.is_empty() {
+            return (0, 0);
+        }
+        let start = self.name_pool.len();
+        if name.is_ascii() {
+            let bytes = name.as_bytes();
+            let max_len = bytes.len().min(u16::MAX as usize);
+            if max_len == 0 || start > (u32::MAX as usize).saturating_sub(max_len) {
+                return (0, 0);
+            }
+            self.name_pool
+                .extend(bytes[..max_len].iter().map(|&b| u16::from(b)));
+            return (start as u32, max_len as u16);
+        }
+        if start >= u32::MAX as usize {
+            return (0, 0);
+        }
+        let max_room = (u32::MAX as usize - start).min(u16::MAX as usize);
+        self.name_pool.extend(name.encode_utf16().take(max_room));
+        let added = self.name_pool.len() - start;
+        if added == 0 {
+            return (0, 0);
+        }
+        (start as u32, added as u16)
+    }
+
+    fn sync_ext_map(&mut self) {
+        if self.extensions.is_empty() {
+            self.extensions.push(String::new());
+        }
+        if self.ext_map.len() + 1 < self.extensions.len() {
+            for (idx, ext) in self.extensions.iter().enumerate().skip(1) {
+                if !ext.is_empty() {
+                    self.ext_map.entry(ext.clone()).or_insert(idx as u16);
+                }
+            }
+        }
     }
 
     pub fn intern_extension(&mut self, ext_lower: &str) -> u16 {
         if ext_lower.is_empty() {
             return 0;
         }
-        if self.extensions.is_empty() {
-            self.extensions.push(String::new());
-        }
-        if let Some(pos) = self.extensions.iter().position(|e| e == ext_lower) {
-            return pos as u16;
+        self.sync_ext_map();
+        if let Some(&id) = self.ext_map.get(ext_lower) {
+            return id;
         }
         if self.extensions.len() >= u16::MAX as usize {
             return 0;
         }
         let id = self.extensions.len() as u16;
-        self.extensions.push(ext_lower.to_owned());
+        let owned = ext_lower.to_owned();
+        self.ext_map.insert(owned.clone(), id);
+        self.extensions.push(owned);
         id
+    }
+
+    /// Zero-allocation (on hit) extension interning + classification directly from a UTF-8 file name.
+    pub fn intern_extension_for_name(&mut self, file_name: &str) -> (u16, u8) {
+        let bytes = file_name.as_bytes();
+        let Some(dot) = bytes.iter().rposition(|&b| b == b'.') else {
+            return (0, K_STORAGE_CATEGORY_OTHER);
+        };
+        if dot == 0 || dot + 1 >= bytes.len() {
+            return (0, K_STORAGE_CATEGORY_OTHER);
+        }
+        let raw_ext = &file_name[dot..];
+        let ext_bytes = raw_ext.as_bytes();
+        if ext_bytes.is_ascii() {
+            if ext_bytes.len() > 24
+                || ext_bytes
+                    .iter()
+                    .any(|&b| b == b'\\' || b == b'/' || b == b' ')
+            {
+                return (0, K_STORAGE_CATEGORY_OTHER);
+            }
+            let mut stack_buf = [0u8; 24];
+            let mut has_upper = false;
+            for (dst, &src) in stack_buf.iter_mut().zip(ext_bytes.iter()) {
+                let lo = src.to_ascii_lowercase();
+                has_upper |= lo != src;
+                *dst = lo;
+            }
+            let ext_lower = if has_upper {
+                std::str::from_utf8(&stack_buf[..ext_bytes.len()]).unwrap_or("")
+            } else {
+                raw_ext
+            };
+            let ext_id = self.intern_extension(ext_lower);
+            let cat = Self::classify_extension(ext_lower);
+            return (ext_id, cat);
+        }
+        let ext_lower = Self::extract_lower_extension(file_name);
+        if ext_lower.is_empty() {
+            return (0, K_STORAGE_CATEGORY_OTHER);
+        }
+        let ext_id = self.intern_extension(&ext_lower);
+        let cat = Self::classify_extension(&ext_lower);
+        (ext_id, cat)
+    }
+
+    /// Zero-allocation (on hit) extension interning + classification directly from a UTF-16 file name.
+    pub fn intern_extension_for_name_u16(&mut self, units: &[u16]) -> (u16, u8) {
+        let Some(dot) = units.iter().rposition(|&u| u == u16::from(b'.')) else {
+            return (0, K_STORAGE_CATEGORY_OTHER);
+        };
+        if dot == 0 || dot + 1 >= units.len() {
+            return (0, K_STORAGE_CATEGORY_OTHER);
+        }
+        let ext_u16 = &units[dot..];
+        if ext_u16.len() <= 24 && ext_u16.iter().all(|&u| u <= 0x7F) {
+            let mut stack_buf = [0u8; 24];
+            for (dst, &u) in stack_buf.iter_mut().zip(ext_u16.iter()) {
+                let b = u as u8;
+                if b == b'\\' || b == b'/' || b == b' ' {
+                    return (0, K_STORAGE_CATEGORY_OTHER);
+                }
+                *dst = b.to_ascii_lowercase();
+            }
+            let ext_lower = std::str::from_utf8(&stack_buf[..ext_u16.len()]).unwrap_or("");
+            let ext_id = self.intern_extension(ext_lower);
+            let cat = Self::classify_extension(ext_lower);
+            return (ext_id, cat);
+        }
+        let owned = String::from_utf16_lossy(ext_u16);
+        if owned.chars().count() > 24 || owned.contains(['\\', '/', ' ']) {
+            return (0, K_STORAGE_CATEGORY_OTHER);
+        }
+        let ext_lower = owned.to_lowercase();
+        let ext_id = self.intern_extension(&ext_lower);
+        let cat = Self::classify_extension(&ext_lower);
+        (ext_id, cat)
     }
 
     #[must_use]
@@ -628,13 +771,25 @@ impl StorageTree {
         if file_name.is_empty() {
             return String::new();
         }
-        let Some(dot) = file_name.rfind('.') else {
+        let bytes = file_name.as_bytes();
+        let Some(dot) = bytes.iter().rposition(|&b| b == b'.') else {
             return String::new();
         };
-        if dot == 0 || dot + 1 >= file_name.len() {
+        if dot == 0 || dot + 1 >= bytes.len() {
             return String::new();
         }
         let ext_slice = &file_name[dot..];
+        if ext_slice.is_ascii() {
+            if ext_slice.len() > 24
+                || ext_slice
+                    .as_bytes()
+                    .iter()
+                    .any(|&b| b == b'\\' || b == b'/' || b == b' ')
+            {
+                return String::new();
+            }
+            return ext_slice.to_ascii_lowercase();
+        }
         if ext_slice.chars().count() > 24 {
             return String::new();
         }
@@ -649,15 +804,20 @@ impl StorageTree {
         if ext_lower.is_empty() {
             return K_STORAGE_CATEGORY_OTHER;
         }
-        let owned;
+        let mut stack_buf = [0u8; 32];
         let key = if ext_lower.starts_with('.') {
             ext_lower
         } else {
-            if ext_lower.len() + 1 >= 32 {
+            let len = ext_lower.len();
+            if len + 1 >= stack_buf.len() {
                 return K_STORAGE_CATEGORY_OTHER;
             }
-            owned = format!(".{ext_lower}");
-            &owned
+            stack_buf[0] = b'.';
+            stack_buf[1..1 + len].copy_from_slice(ext_lower.as_bytes());
+            match std::str::from_utf8(&stack_buf[..1 + len]) {
+                Ok(s) => s,
+                Err(_) => return K_STORAGE_CATEGORY_OTHER,
+            }
         };
         match EXTENSION_CATEGORY_TABLE.binary_search_by(|&(ext, _)| ext.cmp(key)) {
             Ok(idx) => EXTENSION_CATEGORY_TABLE[idx].1,
@@ -713,15 +873,17 @@ impl StorageTree {
         }
         let node_count = self.nodes.len();
 
-        // Pass 1: Build BFS traversal order from root (0) and compute O(N) bottom-up sums.
-        let mut bfs_order = Vec::with_capacity(node_count);
-        bfs_order.push(0u32);
+        // Pass 1: Build BFS traversal order of directories from root (0) and compute O(N) bottom-up sums.
+        let mut bfs_dirs = Vec::with_capacity((node_count / 8).max(16));
+        if self.nodes[0].is_dir() {
+            bfs_dirs.push(0u32);
+        }
         let mut cursor = 0usize;
-        while cursor < bfs_order.len() {
-            let u = bfs_order[cursor] as usize;
+        while cursor < bfs_dirs.len() {
+            let u = bfs_dirs[cursor] as usize;
             cursor += 1;
             let dir = self.nodes[u];
-            if !dir.is_dir() || dir.child_count == 0 {
+            if dir.child_count == 0 {
                 continue;
             }
             let start = dir.first_child_idx as usize;
@@ -730,18 +892,15 @@ impl StorageTree {
                 continue;
             }
             for c in start..start + count {
-                if bfs_order.len() < node_count {
-                    bfs_order.push(c as u32);
+                if self.nodes[c].is_dir() && bfs_dirs.len() < node_count {
+                    bfs_dirs.push(c as u32);
                 }
             }
         }
 
-        for &u_idx in bfs_order.iter().rev() {
+        for &u_idx in bfs_dirs.iter().rev() {
             let u = u_idx as usize;
             let dir = self.nodes[u];
-            if !dir.is_dir() {
-                continue;
-            }
             let mut sum_logical = 0u64;
             let mut sum_allocated = 0u64;
             let mut sum_files = 0u32;
@@ -751,8 +910,7 @@ impl StorageTree {
             let start = dir.first_child_idx as usize;
             let count = dir.child_count as usize;
             if count > 0 && start < node_count && count <= node_count - start {
-                for c in start..start + count {
-                    let child = &self.nodes[c];
+                for child in &self.nodes[start..start + count] {
                     sum_logical = sum_logical.saturating_add(child.logical_bytes);
                     if child.is_allocated_known() {
                         sum_allocated = sum_allocated.saturating_add(child.allocated_bytes);
@@ -785,13 +943,13 @@ impl StorageTree {
 
         // Pass 2: Top-down BFS sorting of every directory's contiguous child slice
         // descending by metric bytes, repairing immediate grandchildren's parent_idx.
-        let mut sort_queue = Vec::with_capacity(node_count / 8 + 16);
+        bfs_dirs.clear();
         if self.nodes[0].is_dir() {
-            sort_queue.push(0u32);
+            bfs_dirs.push(0u32);
         }
         let mut sort_cursor = 0usize;
-        while sort_cursor < sort_queue.len() {
-            let u = sort_queue[sort_cursor] as usize;
+        while sort_cursor < bfs_dirs.len() {
+            let u = bfs_dirs[sort_cursor] as usize;
             sort_cursor += 1;
             let dir = self.nodes[u];
             if !dir.is_dir() || dir.child_count == 0 {
@@ -804,45 +962,47 @@ impl StorageTree {
             }
 
             if count > 1 {
-                self.nodes[start..start + count].sort_by(|a, b| {
-                    let ma = node_metric_bytes(a, use_allocated_for_order);
-                    let mb = node_metric_bytes(b, use_allocated_for_order);
-                    mb.cmp(&ma)
-                        .then_with(|| b.logical_bytes.cmp(&a.logical_bytes))
-                        .then_with(|| b.is_dir().cmp(&a.is_dir()))
-                        .then_with(|| a.name_offset.cmp(&b.name_offset))
-                });
+                if !use_allocated_for_order {
+                    self.nodes[start..start + count].sort_unstable_by(|a, b| {
+                        b.logical_bytes
+                            .cmp(&a.logical_bytes)
+                            .then_with(|| b.is_dir().cmp(&a.is_dir()))
+                            .then_with(|| a.name_offset.cmp(&b.name_offset))
+                    });
+                } else {
+                    self.nodes[start..start + count].sort_unstable_by(|a, b| {
+                        let ma = node_metric_bytes(a, true);
+                        let mb = node_metric_bytes(b, true);
+                        mb.cmp(&ma)
+                            .then_with(|| b.logical_bytes.cmp(&a.logical_bytes))
+                            .then_with(|| b.is_dir().cmp(&a.is_dir()))
+                            .then_with(|| a.name_offset.cmp(&b.name_offset))
+                    });
+                }
+            }
 
+            if dir.folder_count > 0 {
                 for c in start..start + count {
                     let child = self.nodes[c];
                     if !child.is_dir() || child.child_count == 0 {
                         continue;
                     }
-                    let g_start = child.first_child_idx as usize;
-                    let g_count = child.child_count as usize;
-                    if g_start < node_count && g_count <= node_count - g_start {
-                        for g in g_start..g_start + g_count {
-                            self.nodes[g].parent_idx = c as u32;
+                    if count > 1 {
+                        let g_start = child.first_child_idx as usize;
+                        let g_count = child.child_count as usize;
+                        if g_start < node_count && g_count <= node_count - g_start {
+                            for g in g_start..g_start + g_count {
+                                self.nodes[g].parent_idx = c as u32;
+                            }
                         }
                     }
-                }
-            }
-
-            for c in start..start + count {
-                if self.nodes[c].is_dir() && self.nodes[c].child_count > 0 {
-                    sort_queue.push(c as u32);
+                    bfs_dirs.push(c as u32);
                 }
             }
         }
 
         // Pass 3: Extension breakdown, category breakdown, and top-K min-heaps.
-        let mut ext_table_size = self.extensions.len();
-        for n in &self.nodes {
-            if !n.is_dir() && usize::from(n.ext_id) >= ext_table_size {
-                ext_table_size = usize::from(n.ext_id) + 1;
-            }
-        }
-        let mut ext_totals = vec![ExtensionSummary::default(); ext_table_size];
+        let mut ext_totals = vec![ExtensionSummary::default(); self.extensions.len()];
         for (i, es) in ext_totals.iter_mut().enumerate() {
             es.ext_id = i as u16;
         }
@@ -870,6 +1030,9 @@ impl StorageTree {
         let mut largest_file_heap = BinaryHeap::with_capacity(MAX_LARGEST_FILES + 1);
         let mut largest_folder_heap = BinaryHeap::with_capacity(MAX_LARGEST_FOLDERS + 1);
         let mut recent_large_heap = BinaryHeap::with_capacity(MAX_RECENT_LARGE_FILES + 1);
+        let mut min_file_primary = 0u64;
+        let mut min_folder_primary = 0u64;
+        let mut min_recent_primary = 0u64;
 
         for (idx, n) in self.nodes.iter().enumerate() {
             let metric = node_metric_bytes(n, use_allocated_for_order);
@@ -880,7 +1043,11 @@ impl StorageTree {
             };
 
             if n.is_dir() {
-                if idx != 0 && (metric > 0 || n.logical_bytes > 0) {
+                if idx != 0
+                    && (metric > 0 || n.logical_bytes > 0)
+                    && (largest_folder_heap.len() < MAX_LARGEST_FOLDERS
+                        || metric >= min_folder_primary)
+                {
                     push_top_k(
                         &mut largest_folder_heap,
                         MAX_LARGEST_FOLDERS,
@@ -890,6 +1057,11 @@ impl StorageTree {
                             node_idx: idx as u32,
                         },
                     );
+                    if largest_folder_heap.len() == MAX_LARGEST_FOLDERS
+                        && let Some(top) = largest_folder_heap.peek()
+                    {
+                        min_folder_primary = top.primary_bytes;
+                    }
                 }
                 continue;
             }
@@ -904,24 +1076,58 @@ impl StorageTree {
             cs.allocated_bytes = cs.allocated_bytes.saturating_add(alloc);
             cs.file_count = cs.file_count.saturating_add(1);
 
-            if let Some(es) = ext_totals.get_mut(usize::from(n.ext_id)) {
-                if es.file_count == 0 {
-                    es.category_index = cat;
+            let ext_idx = usize::from(n.ext_id);
+            if ext_idx >= ext_totals.len() {
+                let prev_len = ext_totals.len();
+                ext_totals.resize(ext_idx + 1, ExtensionSummary::default());
+                for (i, es) in ext_totals.iter_mut().enumerate().skip(prev_len) {
+                    es.ext_id = i as u16;
                 }
-                es.logical_bytes = es.logical_bytes.saturating_add(n.logical_bytes);
-                es.allocated_bytes = es.allocated_bytes.saturating_add(alloc);
-                es.file_count = es.file_count.saturating_add(1);
             }
+            let es = &mut ext_totals[ext_idx];
+            if es.file_count == 0 {
+                es.category_index = cat;
+            }
+            es.logical_bytes = es.logical_bytes.saturating_add(n.logical_bytes);
+            es.allocated_bytes = es.allocated_bytes.saturating_add(alloc);
+            es.file_count = es.file_count.saturating_add(1);
 
             if metric > 0 || n.logical_bytes > 0 {
-                let candidate = RankedNode {
-                    primary_bytes: metric,
-                    logical_bytes: n.logical_bytes,
-                    node_idx: idx as u32,
-                };
-                push_top_k(&mut largest_file_heap, MAX_LARGEST_FILES, candidate);
-                if metric >= RECENT_LARGE_MIN_BYTES && n.modified_time >= recent_cutoff_ft {
-                    push_top_k(&mut recent_large_heap, MAX_RECENT_LARGE_FILES, candidate);
+                if largest_file_heap.len() < MAX_LARGEST_FILES || metric >= min_file_primary {
+                    push_top_k(
+                        &mut largest_file_heap,
+                        MAX_LARGEST_FILES,
+                        RankedNode {
+                            primary_bytes: metric,
+                            logical_bytes: n.logical_bytes,
+                            node_idx: idx as u32,
+                        },
+                    );
+                    if largest_file_heap.len() == MAX_LARGEST_FILES
+                        && let Some(top) = largest_file_heap.peek()
+                    {
+                        min_file_primary = top.primary_bytes;
+                    }
+                }
+                if metric >= RECENT_LARGE_MIN_BYTES
+                    && n.modified_time >= recent_cutoff_ft
+                    && (recent_large_heap.len() < MAX_RECENT_LARGE_FILES
+                        || metric >= min_recent_primary)
+                {
+                    push_top_k(
+                        &mut recent_large_heap,
+                        MAX_RECENT_LARGE_FILES,
+                        RankedNode {
+                            primary_bytes: metric,
+                            logical_bytes: n.logical_bytes,
+                            node_idx: idx as u32,
+                        },
+                    );
+                    if recent_large_heap.len() == MAX_RECENT_LARGE_FILES
+                        && let Some(top) = recent_large_heap.peek()
+                    {
+                        min_recent_primary = top.primary_bytes;
+                    }
                 }
             }
         }

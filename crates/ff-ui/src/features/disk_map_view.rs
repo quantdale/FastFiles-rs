@@ -324,6 +324,7 @@ pub struct DiskMapView {
     treemap_bitmap: Option<ID2D1Bitmap1>,
     pixel_scratch: Vec<u8>,
     baked_key: TreemapBakeKey,
+    selected_tile_rect: Option<RectF>,
     pending_resize_dim: Option<(u32, u32)>,
     last_resize_at: Option<Instant>,
 
@@ -410,6 +411,7 @@ impl DiskMapView {
             treemap_bitmap: None,
             pixel_scratch: Vec::new(),
             baked_key: TreemapBakeKey::default(),
+            selected_tile_rect: None,
             pending_resize_dim: None,
             last_resize_at: None,
             hovered_hit: TreemapHitResult::default(),
@@ -435,6 +437,7 @@ impl DiskMapView {
         self.tree_rows_dirty = true;
         self.ext_rows_dirty = true;
         self.hovered_hit = TreemapHitResult::default();
+        self.selected_tile_rect = None;
         self.rebuild_breadcrumb_layout();
         self.rebuild_header_layout();
         self.notify_repaint();
@@ -527,14 +530,12 @@ impl DiskMapView {
             ..Default::default()
         };
         self.treemap.build_layout(tree, &opts);
-        let (bgra_u32, bw, bh) = self.treemap.render_to_bgra_buffer(tree, &opts);
-        self.pixel_scratch.clear();
-        self.pixel_scratch.reserve(bgra_u32.len() * 4);
-        for px in bgra_u32 {
-            self.pixel_scratch.extend_from_slice(&px.to_le_bytes());
-        }
+        let (bw, bh) = self
+            .treemap
+            .render_into_bgra_bytes(tree, &opts, &mut self.pixel_scratch);
         self.treemap_bitmap = renderer.create_bitmap_from_bgra(bw, bh, &self.pixel_scratch);
         self.baked_key = desired;
+        self.refresh_selected_tile_rect();
         true
     }
 
@@ -916,37 +917,54 @@ impl DiskMapView {
             let end = start
                 .saturating_add(node.child_count as usize)
                 .min(tree.nodes.len());
-            let mut children: Vec<u32> = (start as u32..end as u32).collect();
             let sort_col = self.sort_col;
             let sort_asc = self.sort_asc;
             let use_alloc = self.use_allocated;
-            children.sort_by(|&a, &b| {
-                let na = &tree.nodes[a as usize];
-                let nb = &tree.nodes[b as usize];
-                let ord = match sort_col {
-                    TreeSortColumn::Name => tree
-                        .name_of(a)
-                        .to_lowercase()
-                        .cmp(&tree.name_of(b).to_lowercase()),
-                    TreeSortColumn::PercentOfParent | TreeSortColumn::Size => {
-                        na.logical_bytes.cmp(&nb.logical_bytes)
+
+            // Fast path: StorageTree::finalize_rollups already sorts children descending by metric bytes.
+            let default_size_desc = !sort_asc
+                && matches!(
+                    sort_col,
+                    TreeSortColumn::Size | TreeSortColumn::PercentOfParent
+                );
+            let already_ordered = default_size_desc
+                && tree.nodes[start..end]
+                    .windows(2)
+                    .all(|w| w[0].logical_bytes >= w[1].logical_bytes);
+
+            if already_ordered {
+                for c_idx in start as u32..end as u32 {
+                    if self.visible_rows.len() >= K_MAX_VISIBLE_TREE_ROWS {
+                        break;
                     }
-                    TreeSortColumn::OnDisk => tree
-                        .metric_bytes(a, use_alloc)
-                        .cmp(&tree.metric_bytes(b, use_alloc)),
-                    TreeSortColumn::Items => {
-                        (na.file_count + na.folder_count).cmp(&(nb.file_count + nb.folder_count))
-                    }
-                    TreeSortColumn::Files => na.file_count.cmp(&nb.file_count),
-                    TreeSortColumn::Folders => na.folder_count.cmp(&nb.folder_count),
-                };
-                if sort_asc { ord } else { ord.reverse() }
-            });
-            for c_idx in children {
-                if self.visible_rows.len() >= K_MAX_VISIBLE_TREE_ROWS {
-                    break;
+                    self.append_tree_subtree(tree, c_idx, depth + 1, my_bytes);
                 }
-                self.append_tree_subtree(tree, c_idx, depth + 1, my_bytes);
+            } else {
+                let mut children: Vec<u32> = (start as u32..end as u32).collect();
+                children.sort_by(|&a, &b| {
+                    let na = &tree.nodes[a as usize];
+                    let nb = &tree.nodes[b as usize];
+                    let ord = match sort_col {
+                        TreeSortColumn::Name => compare_tree_names_ci(tree, a, b),
+                        TreeSortColumn::PercentOfParent | TreeSortColumn::Size => {
+                            na.logical_bytes.cmp(&nb.logical_bytes)
+                        }
+                        TreeSortColumn::OnDisk => tree
+                            .metric_bytes(a, use_alloc)
+                            .cmp(&tree.metric_bytes(b, use_alloc)),
+                        TreeSortColumn::Items => (na.file_count + na.folder_count)
+                            .cmp(&(nb.file_count + nb.folder_count)),
+                        TreeSortColumn::Files => na.file_count.cmp(&nb.file_count),
+                        TreeSortColumn::Folders => na.folder_count.cmp(&nb.folder_count),
+                    };
+                    if sort_asc { ord } else { ord.reverse() }
+                });
+                for c_idx in children {
+                    if self.visible_rows.len() >= K_MAX_VISIBLE_TREE_ROWS {
+                        break;
+                    }
+                    self.append_tree_subtree(tree, c_idx, depth + 1, my_bytes);
+                }
             }
         }
     }
@@ -1002,8 +1020,29 @@ impl DiskMapView {
         }
     }
 
+    fn refresh_selected_tile_rect(&mut self) {
+        if self.selected_node_idx == u32::MAX {
+            self.selected_tile_rect = None;
+            return;
+        }
+        self.selected_tile_rect = self
+            .treemap
+            .leaf_tiles()
+            .iter()
+            .find(|t| t.node_idx == self.selected_node_idx)
+            .map(|t| t.rect)
+            .or_else(|| {
+                self.treemap
+                    .folder_regions()
+                    .iter()
+                    .find(|f| f.node_idx == self.selected_node_idx)
+                    .map(|f| f.rect)
+            });
+    }
+
     fn select_node(&mut self, node_idx: u32, expand_and_scroll: bool, notify: bool) {
         self.selected_node_idx = node_idx;
+        self.refresh_selected_tile_rect();
         if expand_and_scroll && node_idx != u32::MAX {
             self.expand_ancestors_and_scroll_to(node_idx);
         }
@@ -1674,30 +1713,15 @@ impl DiskMapView {
         }
 
         // 120 FPS vector selection/hover overlay + dashed parent outline + tooltip card.
-        if self.selected_node_idx != u32::MAX {
-            let selected_rect = self
-                .treemap
-                .leaf_tiles()
-                .iter()
-                .find(|t| t.node_idx == self.selected_node_idx)
-                .map(|t| t.rect)
-                .or_else(|| {
-                    self.treemap
-                        .folder_regions()
-                        .iter()
-                        .find(|f| f.node_idx == self.selected_node_idx)
-                        .map(|f| f.rect)
-                });
-            if let Some(sel_rect) = selected_rect {
-                let dip_r = self.map_treemap_rect_to_dip(sel_rect);
-                if let Some(sb) = renderer
-                    .solid_brush(to_d2d_color(theme.accent))
-                    .and_then(|b| b.cast::<ID2D1Brush>().ok())
-                {
-                    // SAFETY: Drawing selected node (file or folder) accent outline.
-                    unsafe {
-                        ctx.DrawRectangle(&to_d2d_rect(dip_r), &sb, 2.0, None);
-                    }
+        if let Some(sel_rect) = self.selected_tile_rect {
+            let dip_r = self.map_treemap_rect_to_dip(sel_rect);
+            if let Some(sb) = renderer
+                .solid_brush(to_d2d_color(theme.accent))
+                .and_then(|b| b.cast::<ID2D1Brush>().ok())
+            {
+                // SAFETY: Drawing selected node (file or folder) accent outline.
+                unsafe {
+                    ctx.DrawRectangle(&to_d2d_rect(dip_r), &sb, 2.0, None);
                 }
             }
         }
@@ -1915,15 +1939,10 @@ impl DiskMapHost for DiskMapView {
         let Some(tree) = self.tree.as_ref() else {
             return false;
         };
-        let mut matched = None;
-        for idx in 0..tree.nodes.len() as u32 {
-            if tree.nodes[idx as usize].is_dir()
-                && windows_path_equal(&tree.full_path_of(idx), full_path)
-            {
-                matched = Some(idx);
-                break;
-            }
+        if tree.nodes.is_empty() || !tree.nodes[0].is_dir() {
+            return false;
         }
+        let matched = find_dir_node_by_path(tree, full_path);
         matched.is_some_and(|idx| self.zoom_to_node(idx))
     }
 
@@ -2278,5 +2297,157 @@ impl DiskMapHost for DiskMapView {
 
     fn is_capturing_pointer(&self) -> bool {
         self.splitter_dragging || self.tree_scrollbar.dragging || self.ext_scrollbar.dragging
+    }
+}
+
+fn compare_tree_names_ci(tree: &StorageTree, a: u32, b: u32) -> std::cmp::Ordering {
+    let ua = tree.name_u16_of(a);
+    let ub = tree.name_u16_of(b);
+    if ua.iter().all(|&u| u <= 0x7F) && ub.iter().all(|&u| u <= 0x7F) {
+        let common = ua.len().min(ub.len());
+        for i in 0..common {
+            let ca = (ua[i] as u8).to_ascii_lowercase();
+            let cb = (ub[i] as u8).to_ascii_lowercase();
+            if ca != cb {
+                return ca.cmp(&cb);
+            }
+        }
+        return ua.len().cmp(&ub.len());
+    }
+    tree.name_of(a)
+        .to_lowercase()
+        .cmp(&tree.name_of(b).to_lowercase())
+}
+
+fn u16_name_equals_str_ci(units: &[u16], target: &str) -> bool {
+    if target.is_ascii() {
+        let bytes = target.as_bytes();
+        if units.len() != bytes.len() {
+            return false;
+        }
+        for (&u, &b) in units.iter().zip(bytes.iter()) {
+            if u > 0x7F || !(u as u8).eq_ignore_ascii_case(&b) {
+                return false;
+            }
+        }
+        return true;
+    }
+    let target_u16: Vec<u16> = target.encode_utf16().collect();
+    ff_protocol::windows_path::windows_path_equal_u16(units, &target_u16)
+}
+
+fn find_dir_node_by_path(tree: &StorageTree, full_path: &str) -> Option<u32> {
+    if tree.nodes.is_empty() || !tree.nodes[0].is_dir() {
+        return None;
+    }
+    let root = tree.root_path.as_str();
+    if windows_path_equal(root, full_path) {
+        return Some(0);
+    }
+    // Strip matching root prefix (case-insensitive) and descend O(depth).
+    let root_trimmed = root.trim_end_matches(['\\', '/']);
+    let full_trimmed = full_path.trim_end_matches(['\\', '/']);
+    if windows_path_equal(root_trimmed, full_trimmed) {
+        return Some(0);
+    }
+    let rest = if full_trimmed.len() > root_trimmed.len()
+        && full_trimmed.is_char_boundary(root_trimmed.len())
+        && windows_path_equal(&full_trimmed[..root_trimmed.len()], root_trimmed)
+    {
+        let tail = &full_trimmed[root_trimmed.len()..];
+        if !tail.starts_with(['\\', '/']) {
+            return None;
+        }
+        &tail[1..]
+    } else if !root.is_ascii() || !full_path.is_ascii() {
+        // Fallback for rare Unicode case-folding length changes across prefix boundary.
+        for idx in 0..tree.nodes.len() as u32 {
+            if tree.nodes[idx as usize].is_dir()
+                && windows_path_equal(&tree.full_path_of(idx), full_path)
+            {
+                return Some(idx);
+            }
+        }
+        return None;
+    } else {
+        return None;
+    };
+
+    let mut cur = 0u32;
+    for seg in rest.split(['\\', '/']) {
+        if seg.is_empty() {
+            continue;
+        }
+        let node = &tree.nodes[cur as usize];
+        let start = node.first_child_idx as usize;
+        let end = start
+            .saturating_add(node.child_count as usize)
+            .min(tree.nodes.len());
+        let mut next = None;
+        for c in start..end {
+            if tree.nodes[c].is_dir() && u16_name_equals_str_ci(tree.name_u16_of(c as u32), seg) {
+                next = Some(c as u32);
+                break;
+            }
+        }
+        cur = next?;
+    }
+    Some(cur)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ff_ui_core::storage::{K_STORAGE_FLAG_ALLOCATED_KNOWN, K_STORAGE_FLAG_DIR, StorageNode};
+
+    #[test]
+    fn zoom_to_path_descends_tree_in_o_depth_case_insensitively() {
+        let mut tree = StorageTree::new();
+        tree.root_path = r"C:\Work".to_owned();
+        let (o0, l0) = tree.append_name("Work");
+        let (o1, l1) = tree.append_name("Alpha");
+        let (o2, l2) = tree.append_name("Beta");
+        let (o3, l3) = tree.append_name("leaf.txt");
+        tree.nodes.push(StorageNode {
+            parent_idx: u32::MAX,
+            first_child_idx: 1,
+            child_count: 1,
+            name_offset: o0,
+            name_len: l0,
+            flags: K_STORAGE_FLAG_DIR | K_STORAGE_FLAG_ALLOCATED_KNOWN,
+            ..Default::default()
+        });
+        tree.nodes.push(StorageNode {
+            parent_idx: 0,
+            first_child_idx: 2,
+            child_count: 2,
+            name_offset: o1,
+            name_len: l1,
+            flags: K_STORAGE_FLAG_DIR | K_STORAGE_FLAG_ALLOCATED_KNOWN,
+            ..Default::default()
+        });
+        tree.nodes.push(StorageNode {
+            parent_idx: 1,
+            name_offset: o2,
+            name_len: l2,
+            flags: K_STORAGE_FLAG_DIR | K_STORAGE_FLAG_ALLOCATED_KNOWN,
+            ..Default::default()
+        });
+        tree.nodes.push(StorageNode {
+            parent_idx: 1,
+            name_offset: o3,
+            name_len: l3,
+            logical_bytes: 128,
+            flags: K_STORAGE_FLAG_ALLOCATED_KNOWN,
+            ..Default::default()
+        });
+        assert_eq!(find_dir_node_by_path(&tree, r"c:\work"), Some(0));
+        assert_eq!(find_dir_node_by_path(&tree, r"c:\WORK\alpha"), Some(1));
+        assert_eq!(find_dir_node_by_path(&tree, r"C:\work\ALPHA\beta"), Some(2));
+        assert_eq!(
+            find_dir_node_by_path(&tree, r"C:\Work\Alpha\leaf.txt"),
+            None
+        );
+        assert_eq!(find_dir_node_by_path(&tree, r"C:\Other\Alpha"), None);
     }
 }
