@@ -1,3 +1,7 @@
+> [!WARNING]
+> **Deprecated & Archived:** This `FastFiles-rs` repository is no longer maintained.
+> Active development has moved to **[FastFiles+](https://github.com/quantdale/FastFilesPlus)**, which builds on this stack with the ported C++ algorithmic, SIMD, low-RSS, and UX improvements.
+
 # FastFiles (Rust)
 
 A Windows-native, Rust-first reimplementation of **FastFiles** — a high-speed persistent NTFS file manager built around a strict three-process privilege split, generation-versioned memory-mapped directory snapshots, and hardware-accelerated Direct2D/DirectComposition rendering.
