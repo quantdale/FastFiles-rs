@@ -55,26 +55,36 @@ pub struct DecodedUsnBuffer {
     pub records: Vec<DecodedUsnRecord>,
 }
 
-#[inline]
-fn read_u16_le(bytes: &[u8], offset: usize) -> Option<u16> {
-    let slice = bytes.get(offset..offset.checked_add(2)?)?;
-    Some(u16::from_le_bytes([slice[0], slice[1]]))
+#[inline(always)]
+fn le_u16_at(bytes: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
+}
+
+#[inline(always)]
+fn le_u32_at(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ])
+}
+
+#[inline(always)]
+fn le_u64_at(bytes: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+        bytes[offset + 4],
+        bytes[offset + 5],
+        bytes[offset + 6],
+        bytes[offset + 7],
+    ])
 }
 
 #[inline]
-fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
-    let slice = bytes.get(offset..offset.checked_add(4)?)?;
-    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
-}
-
-#[inline]
-fn read_u64_le(bytes: &[u8], offset: usize) -> Option<u64> {
-    let slice = bytes.get(offset..offset.checked_add(8)?)?;
-    Some(u64::from_le_bytes([
-        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
-    ]))
-}
-
 fn validate_filename_range(
     filename_offset: u16,
     filename_length: u16,
@@ -103,11 +113,9 @@ fn validate_filename_range(
 /// on V3 `FILE_ID_128` FRNs, and filename bounds (`<= 255` UTF-16 chars, even
 /// byte length, within `RecordLength`) are validated before any data is read.
 pub fn decode_usn_record(record_bytes: &[u8]) -> Option<DecodedUsnRecord> {
-    if record_bytes.len() < USN_COMMON_HEADER_SIZE {
-        return None;
-    }
+    let common = record_bytes.first_chunk::<USN_COMMON_HEADER_SIZE>()?;
 
-    let declared_record_length_u32 = read_u32_le(record_bytes, 0)?;
+    let declared_record_length_u32 = le_u32_at(common, 0);
     let declared_record_length = usize::try_from(declared_record_length_u32).ok()?;
     if declared_record_length < USN_COMMON_HEADER_SIZE
         || declared_record_length > record_bytes.len()
@@ -115,8 +123,8 @@ pub fn decode_usn_record(record_bytes: &[u8]) -> Option<DecodedUsnRecord> {
         return None;
     }
 
-    let major_version = read_u16_le(record_bytes, 4)?;
-    let minor_version = read_u16_le(record_bytes, 6)?;
+    let major_version = le_u16_at(common, 4);
+    let minor_version = le_u16_at(common, 6);
     let rec = &record_bytes[..declared_record_length];
 
     let (
@@ -133,31 +141,27 @@ pub fn decode_usn_record(record_bytes: &[u8]) -> Option<DecodedUsnRecord> {
         file_name_offset,
     ) = match major_version {
         2 => {
-            if declared_record_length < USN_RECORD_V2_MIN_SIZE {
-                return None;
-            }
+            let hdr = rec.first_chunk::<USN_RECORD_V2_MIN_SIZE>()?;
             (
                 USN_RECORD_V2_MIN_SIZE,
-                read_u64_le(rec, 8)?,
-                read_u64_le(rec, 16)?,
-                read_u64_le(rec, 24)?,
-                read_u64_le(rec, 32)?,
-                read_u32_le(rec, 40)?,
-                read_u32_le(rec, 44)?,
-                read_u32_le(rec, 48)?,
-                read_u32_le(rec, 52)?,
-                read_u16_le(rec, 56)?,
-                read_u16_le(rec, 58)?,
+                le_u64_at(hdr, 8),
+                le_u64_at(hdr, 16),
+                le_u64_at(hdr, 24),
+                le_u64_at(hdr, 32),
+                le_u32_at(hdr, 40),
+                le_u32_at(hdr, 44),
+                le_u32_at(hdr, 48),
+                le_u32_at(hdr, 52),
+                le_u16_at(hdr, 56),
+                le_u16_at(hdr, 58),
             )
         }
         3 => {
-            if declared_record_length < USN_RECORD_V3_MIN_SIZE {
-                return None;
-            }
-            let frn_low = read_u64_le(rec, 8)?;
-            let frn_high = read_u64_le(rec, 16)?;
-            let parent_low = read_u64_le(rec, 24)?;
-            let parent_high = read_u64_le(rec, 32)?;
+            let hdr = rec.first_chunk::<USN_RECORD_V3_MIN_SIZE>()?;
+            let frn_low = le_u64_at(hdr, 8);
+            let frn_high = le_u64_at(hdr, 16);
+            let parent_low = le_u64_at(hdr, 24);
+            let parent_high = le_u64_at(hdr, 32);
             if frn_high != 0 || parent_high != 0 {
                 return None;
             }
@@ -165,14 +169,14 @@ pub fn decode_usn_record(record_bytes: &[u8]) -> Option<DecodedUsnRecord> {
                 USN_RECORD_V3_MIN_SIZE,
                 frn_low,
                 parent_low,
-                read_u64_le(rec, 40)?,
-                read_u64_le(rec, 48)?,
-                read_u32_le(rec, 56)?,
-                read_u32_le(rec, 60)?,
-                read_u32_le(rec, 64)?,
-                read_u32_le(rec, 68)?,
-                read_u16_le(rec, 72)?,
-                read_u16_le(rec, 74)?,
+                le_u64_at(hdr, 40),
+                le_u64_at(hdr, 48),
+                le_u32_at(hdr, 56),
+                le_u32_at(hdr, 60),
+                le_u32_at(hdr, 64),
+                le_u32_at(hdr, 68),
+                le_u16_at(hdr, 72),
+                le_u16_at(hdr, 74),
             )
         }
         _ => return None,
@@ -187,9 +191,13 @@ pub fn decode_usn_record(record_bytes: &[u8]) -> Option<DecodedUsnRecord> {
 
     let name_slice = &rec[name_start..name_end];
     let mut file_name = Vec::with_capacity(name_slice.len() / 2);
-    for &pair in name_slice.as_chunks::<2>().0 {
-        file_name.push(u16::from_le_bytes(pair));
-    }
+    file_name.extend(
+        name_slice
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| u16::from_le_bytes(pair)),
+    );
 
     Some(DecodedUsnRecord {
         record_length: declared_record_length_u32,
@@ -214,17 +222,15 @@ pub fn decode_usn_record(record_bytes: &[u8]) -> Option<DecodedUsnRecord> {
 /// Rejects truncated headers (`< 8` bytes), malformed or unsupported records,
 /// and any trailing garbage bytes that do not form a complete valid record.
 pub fn decode_usn_buffer(buffer: &[u8]) -> Option<DecodedUsnBuffer> {
-    if buffer.len() < 8 {
-        return None;
-    }
-    let next_usn = read_u64_le(buffer, 0)?;
-    let mut offset = 8usize;
-    let mut records = Vec::new();
+    let next_usn_bytes = buffer.first_chunk::<8>()?;
+    let next_usn = u64::from_le_bytes(*next_usn_bytes);
+    let mut rest = &buffer[8..];
+    let mut records = Vec::with_capacity(rest.len() / 80);
 
-    while offset < buffer.len() {
-        let record = decode_usn_record(&buffer[offset..])?;
+    while !rest.is_empty() {
+        let record = decode_usn_record(rest)?;
         let step = usize::try_from(record.record_length).ok()?;
-        offset = offset.checked_add(step)?;
+        rest = rest.get(step..)?;
         records.push(record);
     }
 

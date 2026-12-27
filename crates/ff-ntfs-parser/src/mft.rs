@@ -97,6 +97,35 @@ pub struct MftDataRuns {
     pub valid_data_size: u64,
 }
 
+#[inline(always)]
+fn le_u16_unchecked_in_chunk(bytes: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
+}
+
+#[inline(always)]
+fn le_u32_unchecked_in_chunk(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ])
+}
+
+#[inline(always)]
+fn le_u64_unchecked_in_chunk(bytes: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+        bytes[offset + 4],
+        bytes[offset + 5],
+        bytes[offset + 6],
+        bytes[offset + 7],
+    ])
+}
+
 #[inline]
 fn read_u16_le(bytes: &[u8], offset: usize) -> Option<u16> {
     let slice = bytes.get(offset..offset.checked_add(2)?)?;
@@ -133,26 +162,59 @@ pub fn apply_fixup_and_validate(record: &mut [u8], bytes_per_sector: u32) -> Fix
         return FixupResult::Malformed;
     }
 
-    if record.get(OFFSET_SIGNATURE..OFFSET_SIGNATURE + 4) != Some(b"FILE".as_slice()) {
+    let Some(hdr) = record.first_chunk::<MIN_HEADER_SIZE>() else {
+        return FixupResult::Malformed;
+    };
+
+    if &hdr[OFFSET_SIGNATURE..OFFSET_SIGNATURE + 4] != b"FILE" {
         return FixupResult::NotAFileRecord;
     }
 
-    let Some(flags) = read_u16_le(record, OFFSET_FLAGS) else {
-        return FixupResult::Malformed;
-    };
+    let flags = le_u16_unchecked_in_chunk(hdr, OFFSET_FLAGS);
     if (flags & FILE_RECORD_IN_USE_FLAG) == 0 {
         return FixupResult::NotInUse;
     }
 
-    let Some(usa_offset_u16) = read_u16_le(record, OFFSET_UPDATE_SEQ_ARRAY_OFFSET) else {
-        return FixupResult::Malformed;
-    };
-    let Some(usa_size_u16) = read_u16_le(record, OFFSET_UPDATE_SEQ_ARRAY_SIZE) else {
-        return FixupResult::Malformed;
-    };
+    let usa_offset = usize::from(le_u16_unchecked_in_chunk(hdr, OFFSET_UPDATE_SEQ_ARRAY_OFFSET));
+    let usa_size = usize::from(le_u16_unchecked_in_chunk(hdr, OFFSET_UPDATE_SEQ_ARRAY_SIZE));
 
-    let usa_offset = usize::from(usa_offset_u16);
-    let usa_size = usize::from(usa_size_u16); // includes the 2-byte USN entry itself
+    // Fast path for the standard 1024-byte (2-sector) NTFS MFT record.
+    if record.len() == UPDATE_SEQUENCE_STRIDE * 2 {
+        if usa_size != 3
+            || usa_offset < MIN_HEADER_SIZE
+            || !usa_offset.is_multiple_of(2)
+            || usa_offset > UPDATE_SEQUENCE_STRIDE - 8
+        {
+            return FixupResult::Malformed;
+        }
+        let Some(usa_slice) = record.get(usa_offset..usa_offset + 6) else {
+            return FixupResult::Malformed;
+        };
+        let Some(&[u0, u1, t0_0, t0_1, t1_0, t1_1]) = usa_slice.first_chunk::<6>() else {
+            return FixupResult::Malformed;
+        };
+        let usn = [u0, u1];
+        let true0 = [t0_0, t0_1];
+        let true1 = [t1_0, t1_1];
+        let tail0 = [record[UPDATE_SEQUENCE_STRIDE - 2], record[UPDATE_SEQUENCE_STRIDE - 1]];
+        let tail1 = [
+            record[UPDATE_SEQUENCE_STRIDE * 2 - 2],
+            record[UPDATE_SEQUENCE_STRIDE * 2 - 1],
+        ];
+
+        if tail0 == usn && tail1 == usn {
+            record[UPDATE_SEQUENCE_STRIDE - 2] = t0_0;
+            record[UPDATE_SEQUENCE_STRIDE - 1] = t0_1;
+            record[UPDATE_SEQUENCE_STRIDE * 2 - 2] = t1_0;
+            record[UPDATE_SEQUENCE_STRIDE * 2 - 1] = t1_1;
+            return FixupResult::Ok;
+        }
+        if tail0 == true0 && tail1 == true1 {
+            return FixupResult::Ok;
+        }
+        return FixupResult::Malformed;
+    }
+
     let Some(usa_bytes) = usa_size.checked_mul(2) else {
         return FixupResult::Malformed;
     };
@@ -219,18 +281,20 @@ pub fn apply_fixup_and_validate(record: &mut [u8], bytes_per_sector: u32) -> Fix
 /// headers, and records without a valid `$FILE_NAME`. Never reads or forwards
 /// `$DATA` content bytes.
 pub fn parse_mft_attributes(record: &[u8]) -> Option<ParsedMftRecord> {
-    if record.len() < MINIMUM_MFT_RECORD_HEADER_SIZE {
-        return None;
-    }
+    let hdr = record.first_chunk::<MINIMUM_MFT_RECORD_HEADER_SIZE>()?;
 
-    let base_file_record_segment = read_u64_le(record, OFFSET_BASE_FILE_RECORD_SEGMENT)?;
+    let base_file_record_segment = le_u64_unchecked_in_chunk(hdr, OFFSET_BASE_FILE_RECORD_SEGMENT);
     if (base_file_record_segment & MFT_SEGMENT_NUMBER_MASK) != 0 {
         return None;
     }
 
-    let first_attribute_offset = usize::from(read_u16_le(record, OFFSET_FIRST_ATTRIBUTE_OFFSET)?);
-    let bytes_in_use = usize::try_from(read_u32_le(record, OFFSET_BYTES_IN_USE)?).ok()?;
-    let header_flags = read_u16_le(record, OFFSET_FLAGS)?;
+    let first_attribute_offset = usize::from(le_u16_unchecked_in_chunk(
+        hdr,
+        OFFSET_FIRST_ATTRIBUTE_OFFSET,
+    ));
+    let bytes_in_use =
+        usize::try_from(le_u32_unchecked_in_chunk(hdr, OFFSET_BYTES_IN_USE)).ok()?;
+    let header_flags = le_u16_unchecked_in_chunk(hdr, OFFSET_FLAGS);
 
     if bytes_in_use > record.len()
         || first_attribute_offset < OFFSET_BASE_FILE_RECORD_SEGMENT + 8
@@ -238,7 +302,7 @@ pub fn parse_mft_attributes(record: &[u8]) -> Option<ParsedMftRecord> {
     {
         return None;
     }
-    let record_extent = bytes_in_use;
+    let active = &record[..bytes_in_use];
 
     let mut have_standard_information = false;
     let mut creation_time = 0u64;
@@ -246,12 +310,11 @@ pub fn parse_mft_attributes(record: &[u8]) -> Option<ParsedMftRecord> {
     let mut last_access_time = 0u64;
     let mut standard_info_attributes = 0u32;
 
-    let mut have_name = false;
     let mut parent_ref = 0u64;
     let mut real_size = 0u64;
     let mut allocated_size = 0u64;
     let mut best_namespace = 0xFFu8;
-    let mut best_name: Vec<u16> = Vec::new();
+    let mut best_name_range: Option<(usize, usize)> = None;
 
     let mut have_data_size = false;
     let mut data_logical_size = 0u64;
@@ -260,28 +323,29 @@ pub fn parse_mft_attributes(record: &[u8]) -> Option<ParsedMftRecord> {
     let mut offset = first_attribute_offset;
     let mut have_end_marker = false;
 
-    while record_extent - offset >= 4 {
-        let type_code = read_u32_le(record, offset)?;
+    while let Some(rem) = active.get(offset..) {
+        let Some(type_bytes) = rem.first_chunk::<4>() else {
+            break;
+        };
+        let type_code = u32::from_le_bytes(*type_bytes);
         if type_code == ATTR_TYPE_END {
             have_end_marker = true;
             break;
         }
-        if record_extent - offset < 24 {
+        let attr_hdr = rem.first_chunk::<24>()?;
+        let record_length = usize::try_from(le_u32_unchecked_in_chunk(attr_hdr, 4)).ok()?;
+        if record_length < 24 || record_length > rem.len() {
             return None;
         }
-        let record_length = usize::try_from(read_u32_le(record, offset + 4)?).ok()?;
-        if record_length < 24 || record_length > record_extent - offset {
-            return None;
-        }
-        let attr = &record[offset..offset + record_length];
-        let form_code = attr[8];
-        let attr_name_length = attr[9];
+        let attr = &rem[..record_length];
+        let form_code = attr_hdr[8];
+        let attr_name_length = attr_hdr[9];
 
         if form_code == 0
             && (type_code == ATTR_TYPE_STANDARD_INFORMATION || type_code == ATTR_TYPE_FILE_NAME)
         {
-            let value_length = usize::try_from(read_u32_le(attr, 16)?).ok()?;
-            let value_offset = usize::from(read_u16_le(attr, 20)?);
+            let value_length = usize::try_from(le_u32_unchecked_in_chunk(attr_hdr, 16)).ok()?;
+            let value_offset = usize::from(le_u16_unchecked_in_chunk(attr_hdr, 20));
             let value_end = value_offset.checked_add(value_length)?;
             if value_offset < 24 || value_end > record_length {
                 return None;
@@ -289,41 +353,34 @@ pub fn parse_mft_attributes(record: &[u8]) -> Option<ParsedMftRecord> {
             let value = &attr[value_offset..value_end];
 
             if type_code == ATTR_TYPE_STANDARD_INFORMATION {
-                if value_length < 36 {
-                    return None;
-                }
-                creation_time = read_u64_le(value, 0)?;
-                last_modified_time = read_u64_le(value, 8)?;
-                last_access_time = read_u64_le(value, 24)?;
-                standard_info_attributes = read_u32_le(value, 32)?;
+                let si = value.first_chunk::<36>()?;
+                creation_time = le_u64_unchecked_in_chunk(si, 0);
+                last_modified_time = le_u64_unchecked_in_chunk(si, 8);
+                last_access_time = le_u64_unchecked_in_chunk(si, 24);
+                standard_info_attributes = le_u32_unchecked_in_chunk(si, 32);
                 have_standard_information = true;
-            } else if value_length >= 66 {
-                let name_length_chars = usize::from(value[64]);
-                let ns_type = value[65];
+            } else if let Some(fn_hdr) = value.first_chunk::<66>() {
+                let name_length_chars = usize::from(fn_hdr[64]);
+                let ns_type = fn_hdr[65];
                 let name_bytes = name_length_chars * 2;
                 if name_length_chars > 0
-                    && 66usize.checked_add(name_bytes)? <= value_length
-                    && (!have_name
+                    && 66usize + name_bytes <= value_length
+                    && (best_name_range.is_none()
                         || (best_namespace == FILE_NAME_NAMESPACE_DOS
                             && ns_type != FILE_NAME_NAMESPACE_DOS))
                 {
-                    parent_ref = read_u64_le(value, 0)?;
-                    allocated_size = read_u64_le(value, 40)?;
-                    real_size = read_u64_le(value, 48)?;
+                    parent_ref = le_u64_unchecked_in_chunk(fn_hdr, 0);
+                    allocated_size = le_u64_unchecked_in_chunk(fn_hdr, 40);
+                    real_size = le_u64_unchecked_in_chunk(fn_hdr, 48);
                     best_namespace = ns_type;
-                    let name_slice = &value[66..66 + name_bytes];
-                    best_name.clear();
-                    best_name.reserve(name_length_chars);
-                    for &pair in name_slice.as_chunks::<2>().0 {
-                        best_name.push(u16::from_le_bytes(pair));
-                    }
-                    have_name = true;
+                    let name_start = offset + value_offset + 66;
+                    best_name_range = Some((name_start, name_start + name_bytes));
                 }
             }
         } else if type_code == ATTR_TYPE_DATA && attr_name_length == 0 {
             if form_code == 0 {
-                let value_length = usize::try_from(read_u32_le(attr, 16)?).ok()?;
-                let value_offset = usize::from(read_u16_le(attr, 20)?);
+                let value_length = usize::try_from(le_u32_unchecked_in_chunk(attr_hdr, 16)).ok()?;
+                let value_offset = usize::from(le_u16_unchecked_in_chunk(attr_hdr, 20));
                 let value_end = value_offset.checked_add(value_length)?;
                 if value_offset < 24 || value_end > record_length {
                     return None;
@@ -335,22 +392,18 @@ pub fn parse_mft_attributes(record: &[u8]) -> Option<ParsedMftRecord> {
                     have_data_size = true;
                 }
             } else if form_code == 1 {
-                if record_length < 64 {
-                    return None;
-                }
-                let lowest_vcn = read_u64_le(attr, 16)?;
+                let nr_hdr = attr.first_chunk::<64>()?;
+                let lowest_vcn = le_u64_unchecked_in_chunk(nr_hdr, 16);
                 if lowest_vcn == 0 && !have_data_size {
-                    let attr_flags = read_u16_le(attr, 12)?;
-                    let compression_unit = attr[34];
-                    let mut alloc_size = read_u64_le(attr, 40)?;
-                    let data_size = read_u64_le(attr, 48)?;
+                    let attr_flags = le_u16_unchecked_in_chunk(nr_hdr, 12);
+                    let compression_unit = nr_hdr[34];
+                    let mut alloc_size = le_u64_unchecked_in_chunk(nr_hdr, 40);
+                    let data_size = le_u64_unchecked_in_chunk(nr_hdr, 48);
                     if compression_unit != 0
                         && (attr_flags & (ATTR_FLAG_COMPRESSED | ATTR_FLAG_SPARSE)) != 0
                     {
-                        if record_length < 72 {
-                            return None;
-                        }
-                        alloc_size = read_u64_le(attr, 64)?;
+                        let comp_hdr = attr.first_chunk::<72>()?;
+                        alloc_size = le_u64_unchecked_in_chunk(comp_hdr, 64);
                     }
                     data_logical_size = data_size;
                     data_allocated_size = alloc_size;
@@ -364,9 +417,19 @@ pub fn parse_mft_attributes(record: &[u8]) -> Option<ParsedMftRecord> {
         offset += record_length;
     }
 
-    if !have_end_marker || !have_standard_information || !have_name {
+    if !have_end_marker || !have_standard_information {
         return None;
     }
+    let (name_start, name_end) = best_name_range?;
+    let name_slice = &active[name_start..name_end];
+    let mut best_name = Vec::with_capacity(name_slice.len() / 2);
+    best_name.extend(
+        name_slice
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| u16::from_le_bytes(pair)),
+    );
 
     let merged_attributes = standard_info_attributes
         | if (header_flags & FILE_RECORD_DIRECTORY_FLAG) != 0 {
@@ -1137,6 +1200,53 @@ mod tests {
         );
         let parsed = parse_mft_attributes(&base.buf).expect("base record");
         assert_eq!(parsed.file_name, utf16("base_record.txt"));
+    }
+
+    #[test]
+    fn fixup_fast_and_general_paths_handle_non_1024_and_edge_usa_offsets() {
+        // 4096-byte (8-sector) record takes the general path.
+        let mut r4k = SyntheticMftBuilder::new(4096, 0x0001);
+        r4k.add_standard_info(1, 2, 3, 0x20);
+        r4k.add_file_name(5, 4096, 100, 1, &utf16("fourk.bin"));
+        write_u16_le(&mut r4k.buf, 510, 0xA001);
+        write_u16_le(&mut r4k.buf, 4094, 0xA008);
+        r4k.finalize(0x4444, true);
+        assert_eq!(apply_fixup_and_validate(&mut r4k.buf, 4096), FixupResult::Ok);
+        assert_eq!(read_u16_le(&r4k.buf, 510), Some(0xA001));
+        assert_eq!(read_u16_le(&r4k.buf, 4094), Some(0xA008));
+        // Idempotent second call.
+        assert_eq!(apply_fixup_and_validate(&mut r4k.buf, 4096), FixupResult::Ok);
+
+        // 1024-byte record with exact max valid USA offset (504 -> ends at 510).
+        let mut max_usa = SyntheticMftBuilder::new(1024, 0x0001);
+        max_usa.finalize_without_usa();
+        write_u16_le(&mut max_usa.buf, 4, 504);
+        write_u16_le(&mut max_usa.buf, 6, 3);
+        write_u16_le(&mut max_usa.buf, 504, 0x7777); // USN
+        write_u16_le(&mut max_usa.buf, 506, 0x1234); // true sector 0 tail
+        write_u16_le(&mut max_usa.buf, 508, 0x5678); // true sector 1 tail
+        write_u16_le(&mut max_usa.buf, 510, 0x7777);
+        write_u16_le(&mut max_usa.buf, 1022, 0x7777);
+        assert_eq!(
+            apply_fixup_and_validate(&mut max_usa.buf, 512),
+            FixupResult::Ok
+        );
+        assert_eq!(read_u16_le(&max_usa.buf, 510), Some(0x1234));
+        assert_eq!(read_u16_le(&max_usa.buf, 1022), Some(0x5678));
+
+        // Win32 before DOS still retains Win32 name.
+        let mut win_first = SyntheticMftBuilder::new(1024, 0x0001);
+        win_first.add_standard_info(1, 2, 3, 0x20);
+        win_first.add_file_name(5, 8192, 500, 1, &utf16("PrimaryLongName.txt"));
+        win_first.add_file_name(5, 4096, 100, 2, &utf16("PRIMAR~1.TXT"));
+        win_first.finalize(0x0909, true);
+        assert_eq!(
+            apply_fixup_and_validate(&mut win_first.buf, 512),
+            FixupResult::Ok
+        );
+        let parsed = parse_mft_attributes(&win_first.buf).expect("win-first");
+        assert_eq!(parsed.file_name, utf16("PrimaryLongName.txt"));
+        assert_eq!(parsed.size_bytes, 500);
     }
 
     #[test]
