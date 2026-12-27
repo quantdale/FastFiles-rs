@@ -3,7 +3,8 @@
 //! interactive category proportion bar + chips, and virtualized leaderboards
 //! with recursive per-category cross-filtering.
 
-use std::collections::VecDeque;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::ffi::c_void;
 use std::sync::Arc;
 
@@ -251,6 +252,8 @@ pub struct StorageAnalysisView {
     leaderboard_rows: Vec<LeaderboardRow>,
     tab_counts: [usize; 4],
     largest_folder_node_idx: u32,
+    cached_cat_folders_key: (u64, i8, bool),
+    cached_cat_folders: Vec<(u32, u64)>,
     data_dirty: bool,
 
     bounds: RectF,
@@ -314,6 +317,8 @@ impl StorageAnalysisView {
             leaderboard_rows: Vec::new(),
             tab_counts: [0; 4],
             largest_folder_node_idx: u32::MAX,
+            cached_cat_folders_key: (0, -1, false),
+            cached_cat_folders: Vec::new(),
             data_dirty: true,
             bounds: RectF::default(),
             scrollbar: ScrollbarState::default(),
@@ -473,49 +478,6 @@ impl StorageAnalysisView {
         let cat_filter = self.active_category_filter;
         let use_alloc = self.use_allocated;
 
-        // Recursive per-category subtree sums via bottom-up BFS when a category filter is active.
-        let cat_folder_bytes: Vec<u64> = if cat_filter >= 0 {
-            let target_cat = cat_filter as u8;
-            let mut bfs = Vec::with_capacity(tree.nodes.len());
-            let mut q = VecDeque::new();
-            q.push_back(0u32);
-            while let Some(idx) = q.pop_front() {
-                bfs.push(idx);
-                let node = &tree.nodes[idx as usize];
-                if node.is_dir() && node.child_count > 0 {
-                    let s = node.first_child_idx as usize;
-                    let e = s
-                        .saturating_add(node.child_count as usize)
-                        .min(tree.nodes.len());
-                    for c in s..e {
-                        q.push_back(c as u32);
-                    }
-                }
-            }
-            let mut sums = vec![0u64; tree.nodes.len()];
-            for &idx in bfs.iter().rev() {
-                let node = &tree.nodes[idx as usize];
-                if !node.is_dir() {
-                    if node.category_index == target_cat {
-                        sums[idx as usize] = tree.metric_bytes(idx, use_alloc);
-                    }
-                } else if node.child_count > 0 {
-                    let s = node.first_child_idx as usize;
-                    let e = s
-                        .saturating_add(node.child_count as usize)
-                        .min(tree.nodes.len());
-                    let mut total = 0u64;
-                    for &child_sum in &sums[s..e] {
-                        total = total.saturating_add(child_sum);
-                    }
-                    sums[idx as usize] = total;
-                }
-            }
-            sums
-        } else {
-            Vec::new()
-        };
-
         let files_filtered: Vec<u32> = tree
             .top_largest_files
             .iter()
@@ -530,16 +492,16 @@ impl StorageAnalysisView {
             .take(K_MAX_LEADERBOARD_ROWS)
             .collect();
 
+        // Compute top-K per-category folder sums lazily via dir-only BFS + top-200 min-heap,
+        // and cache per `(tree_generation, cat_filter, use_alloc)` so tab switches skip BFS.
         let folders_filtered: Vec<(u32, u64)> = if cat_filter >= 0 {
-            let mut v: Vec<(u32, u64)> = (1..tree.nodes.len() as u32)
-                .filter(|&idx| {
-                    tree.nodes[idx as usize].is_dir() && cat_folder_bytes[idx as usize] > 0
-                })
-                .map(|idx| (idx, cat_folder_bytes[idx as usize]))
-                .collect();
-            v.sort_by_key(|item| std::cmp::Reverse(item.1));
-            v.truncate(K_MAX_LEADERBOARD_ROWS);
-            v
+            let cache_key = (self.tree_generation, cat_filter, use_alloc);
+            if self.cached_cat_folders_key != cache_key {
+                self.cached_cat_folders =
+                    compute_top_category_folders(tree, cat_filter as u8, use_alloc);
+                self.cached_cat_folders_key = cache_key;
+            }
+            self.cached_cat_folders.clone()
         } else {
             tree.top_largest_folders
                 .iter()
@@ -1930,5 +1892,153 @@ impl StorageAnalysisHost for StorageAnalysisView {
 
     fn is_capturing_pointer(&self) -> bool {
         self.scrollbar.dragging
+    }
+}
+
+/// Computes the top `K_MAX_LEADERBOARD_ROWS` folders with non-zero bytes in `target_cat`
+/// using a directory-only BFS and a bounded min-heap (avoiding full O(D log D) sort).
+fn compute_top_category_folders(
+    tree: &StorageTree,
+    target_cat: u8,
+    use_alloc: bool,
+) -> Vec<(u32, u64)> {
+    let node_count = tree.nodes.len();
+    if node_count <= 1 || !tree.nodes[0].is_dir() {
+        return Vec::new();
+    }
+    let mut bfs_dirs = Vec::with_capacity((node_count / 8).max(16));
+    bfs_dirs.push(0u32);
+    let mut cursor = 0usize;
+    while cursor < bfs_dirs.len() {
+        let u = bfs_dirs[cursor] as usize;
+        cursor += 1;
+        let node = &tree.nodes[u];
+        if node.child_count == 0 {
+            continue;
+        }
+        let s = node.first_child_idx as usize;
+        let e = s.saturating_add(node.child_count as usize).min(node_count);
+        for c in s..e {
+            if tree.nodes[c].is_dir() {
+                bfs_dirs.push(c as u32);
+            }
+        }
+    }
+
+    let mut dir_sums = vec![0u64; node_count];
+    // Min-heap keeping top K by (bytes desc, node_idx asc):
+    // BinaryHeap is a max-heap, so `(Reverse(bytes), node_idx)` pops smallest bytes / largest idx first.
+    let mut heap: BinaryHeap<(Reverse<u64>, u32)> =
+        BinaryHeap::with_capacity(K_MAX_LEADERBOARD_ROWS + 1);
+    let mut min_top_bytes = 0u64;
+
+    for &idx in bfs_dirs.iter().rev() {
+        let node = &tree.nodes[idx as usize];
+        let mut total = 0u64;
+        if node.child_count > 0 {
+            let s = node.first_child_idx as usize;
+            let e = s.saturating_add(node.child_count as usize).min(node_count);
+            for (c, &child_dir_sum) in dir_sums.iter().enumerate().take(e).skip(s) {
+                let child = &tree.nodes[c];
+                if child.is_dir() {
+                    total = total.saturating_add(child_dir_sum);
+                } else if child.category_index == target_cat {
+                    total = total.saturating_add(tree.metric_bytes(c as u32, use_alloc));
+                }
+            }
+        }
+        dir_sums[idx as usize] = total;
+        if idx != 0 && total > 0 {
+            if heap.len() < K_MAX_LEADERBOARD_ROWS {
+                heap.push((Reverse(total), idx));
+                if heap.len() == K_MAX_LEADERBOARD_ROWS
+                    && let Some(&(Reverse(b), _)) = heap.peek()
+                {
+                    min_top_bytes = b;
+                }
+            } else if total >= min_top_bytes {
+                let candidate = (Reverse(total), idx);
+                let mut replaced = false;
+                if let Some(mut top) = heap.peek_mut()
+                    && candidate < *top
+                {
+                    *top = candidate;
+                    replaced = true;
+                }
+                if replaced && let Some(&(Reverse(b), _)) = heap.peek() {
+                    min_top_bytes = b;
+                }
+            }
+        }
+    }
+
+    let mut out: Vec<(u32, u64)> = heap.into_iter().map(|(Reverse(b), idx)| (idx, b)).collect();
+    out.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ff_ui_core::storage::{
+        K_STORAGE_CATEGORY_CODE, K_STORAGE_CATEGORY_VIDEOS, K_STORAGE_FLAG_ALLOCATED_KNOWN,
+        K_STORAGE_FLAG_DIR, StorageNode,
+    };
+
+    #[test]
+    fn compute_top_category_folders_ranks_and_breaks_ties_identically() {
+        let mut tree = StorageTree::new();
+        tree.root_path = r"C:\".to_owned();
+        let (o0, l0) = tree.append_name("C:");
+        tree.nodes.push(StorageNode {
+            parent_idx: u32::MAX,
+            first_child_idx: 1,
+            child_count: 3,
+            name_offset: o0,
+            name_len: l0,
+            flags: K_STORAGE_FLAG_DIR | K_STORAGE_FLAG_ALLOCATED_KNOWN,
+            ..Default::default()
+        });
+        for d in 0..3u32 {
+            let (off, len) = tree.append_name(&format!("d{d}"));
+            tree.nodes.push(StorageNode {
+                parent_idx: 0,
+                first_child_idx: 4 + d * 2,
+                child_count: 2,
+                name_offset: off,
+                name_len: len,
+                flags: K_STORAGE_FLAG_DIR | K_STORAGE_FLAG_ALLOCATED_KNOWN,
+                ..Default::default()
+            });
+        }
+        // d0: 500 code, 900 video
+        // d1: 500 code, 100 video
+        // d2: 0 code, 2000 video
+        let specs = [
+            (1u32, K_STORAGE_CATEGORY_CODE, 500u64),
+            (1, K_STORAGE_CATEGORY_VIDEOS, 900),
+            (2, K_STORAGE_CATEGORY_CODE, 500),
+            (2, K_STORAGE_CATEGORY_VIDEOS, 100),
+            (3, K_STORAGE_CATEGORY_VIDEOS, 2000),
+            (3, K_STORAGE_CATEGORY_VIDEOS, 0),
+        ];
+        for (i, (parent, cat, bytes)) in specs.into_iter().enumerate() {
+            let (off, len) = tree.append_name(&format!("f{i}.dat"));
+            tree.nodes.push(StorageNode {
+                parent_idx: parent,
+                name_offset: off,
+                name_len: len,
+                category_index: cat,
+                logical_bytes: bytes,
+                allocated_bytes: bytes,
+                flags: K_STORAGE_FLAG_ALLOCATED_KNOWN,
+                file_count: 1,
+                ..Default::default()
+            });
+        }
+        let code_top = compute_top_category_folders(&tree, K_STORAGE_CATEGORY_CODE, false);
+        assert_eq!(code_top, vec![(1, 500), (2, 500)]);
+        let video_top = compute_top_category_folders(&tree, K_STORAGE_CATEGORY_VIDEOS, false);
+        assert_eq!(video_top, vec![(3, 2000), (1, 900), (2, 100)]);
     }
 }
