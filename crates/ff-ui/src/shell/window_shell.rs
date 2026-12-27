@@ -2750,8 +2750,13 @@ impl WindowShell {
         self.inspector
             .set_selection(selected, &title, total_items, total_bytes, true, loc.path());
 
-        if self.inspector_mode == InspectorPaneMode::Preview
-            && let Some(item) = preview_candidate
+        if self.inspector_mode != InspectorPaneMode::Preview || preview_candidate.is_none() {
+            if !self.active_preview_path.is_empty() {
+                self.active_preview_path.clear();
+                self.active_preview_req_id = 0;
+                self.preview_host.clear();
+            }
+        } else if let Some(item) = preview_candidate
             && !windows_path_equal(&item.full_path, &self.active_preview_path)
         {
             self.active_preview_path = item.full_path.clone();
