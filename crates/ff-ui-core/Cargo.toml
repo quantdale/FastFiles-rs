@@ -8,6 +8,7 @@ license.workspace = true
 [lib]
 name = "ff_ui_core"
 path = "src/lib.rs"
+doctest = false
 
 [dependencies]
 ff-protocol = { workspace = true }

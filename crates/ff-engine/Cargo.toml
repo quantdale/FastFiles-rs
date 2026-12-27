@@ -8,6 +8,7 @@ license.workspace = true
 [lib]
 name = "ff_engine"
 path = "src/lib.rs"
+doctest = false
 
 [[bin]]
 name = "FastFilesEngine"

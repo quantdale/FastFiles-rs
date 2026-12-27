@@ -38,8 +38,8 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GWLP_USERDATA, GetWindowLongPtrW,
-    HWND_MESSAGE, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SetWindowLongPtrW,
-    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW,
+    HWND_MESSAGE, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
+    RegisterClassW, SetWindowLongPtrW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW,
 };
 use windows_core::{PCWSTR, Result, implement};
 use zip::ZipWriter;
@@ -177,11 +177,19 @@ impl TestHostWindow {
                     return ev;
                 }
             }
+            let now = Instant::now();
             assert!(
-                Instant::now() < deadline,
+                now < deadline,
                 "Timed out waiting for FileOperations completion"
             );
-            std::thread::sleep(Duration::from_millis(5));
+            let wait_ms = deadline
+                .saturating_duration_since(now)
+                .as_millis()
+                .clamp(1, 50) as u32;
+            // SAFETY: Waiting on the current thread's message queue until posted events arrive.
+            unsafe {
+                let _ = MsgWaitForMultipleObjects(None, false, wait_ms, QS_ALLINPUT);
+            }
         }
     }
 
@@ -198,11 +206,19 @@ impl TestHostWindow {
                     return res;
                 }
             }
+            let now = Instant::now();
             assert!(
-                Instant::now() < deadline,
+                now < deadline,
                 "Timed out waiting for PreviewController completion"
             );
-            std::thread::sleep(Duration::from_millis(5));
+            let wait_ms = deadline
+                .saturating_duration_since(now)
+                .as_millis()
+                .clamp(1, 50) as u32;
+            // SAFETY: Waiting on the current thread's message queue until posted preview arrives.
+            unsafe {
+                let _ = MsgWaitForMultipleObjects(None, false, wait_ms, QS_ALLINPUT);
+            }
         }
     }
 }

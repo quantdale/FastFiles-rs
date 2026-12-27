@@ -8,6 +8,7 @@ license.workspace = true
 [lib]
 name = "ff_installer"
 path = "src/lib.rs"
+doctest = false
 
 [[bin]]
 name = "FastFilesSetup"

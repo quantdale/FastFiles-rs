@@ -56,11 +56,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, EnumThreadWindows, FindWindowExW,
     GWLP_USERDATA, GetClassNameW, GetClientRect, GetWindowLongPtrW, IsWindow, LB_GETCOUNT,
-    LB_GETCURSEL, MSG, NCCALCSIZE_PARAMS, PM_NOREMOVE, PM_REMOVE, PeekMessageW, PostMessageW,
-    PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOW, SendMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CLOSE,
-    WM_GETOBJECT, WM_KEYDOWN, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCMOUSEMOVE, WM_PAINT, WM_QUIT,
-    WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    LB_GETCURSEL, MSG, MsgWaitForMultipleObjects, NCCALCSIZE_PARAMS, PM_NOREMOVE, PM_REMOVE,
+    PeekMessageW, PostMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassW, SW_HIDE, SW_SHOW,
+    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage,
+    WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_GETOBJECT, WM_KEYDOWN, WM_NCCALCSIZE, WM_NCHITTEST,
+    WM_NCMOUSEMOVE, WM_PAINT, WM_QUIT, WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 use windows_core::{BOOL, Interface, PCWSTR};
 
@@ -774,11 +774,17 @@ fn run_window_shell_smoke_cycle() -> (u32, u32) {
             if quit_received {
                 break;
             }
+            let now = Instant::now();
             assert!(
-                Instant::now() < deadline,
+                now < deadline,
                 "Timed out waiting for WindowShell WM_QUIT teardown"
             );
-            std::thread::sleep(Duration::from_millis(5));
+            let wait_ms = deadline
+                .saturating_duration_since(now)
+                .as_millis()
+                .clamp(1, 50) as u32;
+            // SAFETY: Waiting on the current thread's message queue until WM_QUIT arrives.
+            let _ = MsgWaitForMultipleObjects(None, false, wait_ms, QS_ALLINPUT);
         }
 
         assert!(

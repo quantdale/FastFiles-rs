@@ -8,6 +8,7 @@ license.workspace = true
 [lib]
 name = "ff_ntfs_parser"
 path = "src/lib.rs"
+doctest = false
 
 [lints]
 workspace = true
