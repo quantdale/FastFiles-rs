@@ -11,14 +11,9 @@ path = "src/lib.rs"
 
 [dependencies]
 ff-protocol = { workspace = true }
-ff-search = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 bitflags = { workspace = true }
-thiserror = { workspace = true }
-
-[dev-dependencies]
-tempfile = { workspace = true }
 
 [lints]
 workspace = true

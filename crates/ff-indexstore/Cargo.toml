@@ -10,21 +10,14 @@ name = "ff_indexstore"
 path = "src/lib.rs"
 
 [dependencies]
-ff-ntfs-parser = { workspace = true }
-ff-protocol = { workspace = true }
 rusqlite = { workspace = true }
-parking_lot = { workspace = true }
 bitflags = { workspace = true }
-thiserror = { workspace = true }
 windows-sys = { workspace = true, features = [
-    "Win32_Foundation",
     "Win32_Globalization",
-    "Win32_Storage_FileSystem",
-    "Win32_System_SystemInformation",
-    "Win32_System_Threading",
 ] }
 
 [dev-dependencies]
+parking_lot = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]

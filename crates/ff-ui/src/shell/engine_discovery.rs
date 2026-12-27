@@ -348,7 +348,7 @@ pub fn validate_and_lock_engine_executable(
     };
 
     result.canonical_path = canonical_path.clone();
-    let raw_sys_handle: windows_sys::Win32::Foundation::HANDLE = handle.as_raw().0;
+    let raw_sys_handle: *mut std::ffi::c_void = handle.as_raw().0;
     result.signer_thumbprint =
         verify_authenticode_and_get_thumbprint(raw_sys_handle, &canonical_path);
 
