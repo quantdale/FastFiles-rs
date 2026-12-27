@@ -872,26 +872,40 @@ impl CompactSearchIndex {
                 break;
             };
             let vol_row_id = vol.row_id;
-            let _ = store.for_each_entry(vol_row_id, |rec| {
+            let mut u16_scratch: Vec<u16> = Vec::with_capacity(64);
+            let _ = store.for_each_entry_utf8(vol_row_id, |rec| {
                 let is_root = rec.parent_id == rec.id;
-                let name_str = String::from_utf16_lossy(&rec.name);
-                let name_bytes = name_str.as_bytes();
                 let Ok(name_offset) = u32::try_from(names_utf8.len()) else {
                     return;
                 };
-                let name_len = name_bytes.len().min(u16::MAX as usize) as u16;
-                let slice = &name_bytes[..name_len as usize];
-                names_utf8.extend_from_slice(slice);
-                let mut name_is_ascii = true;
-                for &b in slice {
-                    if b >= 0x80 {
-                        name_is_ascii = false;
-                    }
-                    names_folded.push(if b.is_ascii_uppercase() { b + 0x20 } else { b });
-                }
+                let name_is_ascii = rec.name_bytes.is_ascii();
+                let (name_len, exceptional) = if name_is_ascii {
+                    let len = rec.name_bytes.len().min(u16::MAX as usize);
+                    let slice = &rec.name_bytes[..len];
+                    names_utf8.extend_from_slice(slice);
+                    names_folded.extend(
+                        slice
+                            .iter()
+                            .map(|&b| if b.is_ascii_uppercase() { b + 0x20 } else { b }),
+                    );
+                    (len as u16, false)
+                } else {
+                    let cow = String::from_utf8_lossy(rec.name_bytes);
+                    let raw = cow.as_bytes();
+                    let len = raw.len().min(u16::MAX as usize);
+                    let slice = &raw[..len];
+                    names_utf8.extend_from_slice(slice);
+                    names_folded.extend(
+                        slice
+                            .iter()
+                            .map(|&b| if b.is_ascii_uppercase() { b + 0x20 } else { b }),
+                    );
+                    u16_scratch.clear();
+                    u16_scratch.extend(cow.encode_utf16());
+                    (len as u16, name_requires_candidate_side_set(&u16_scratch))
+                };
 
                 let is_dir = (rec.attributes & K_FILE_ATTRIBUTE_DIRECTORY) != 0;
-                let exceptional = !name_is_ascii && name_requires_candidate_side_set(&rec.name);
 
                 let mut flags = 0u16;
                 if is_dir {

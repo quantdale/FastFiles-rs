@@ -1,5 +1,6 @@
 //! Durable single-writer SQLite WAL + FTS5 index store (`user_version = 3`).
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ffi::c_int;
 use std::path::Path;
@@ -250,6 +251,22 @@ impl Default for CheckpointDiagnostics {
     }
 }
 
+/// Borrowed zero-allocation view of an entry row streamed directly as UTF-8 bytes
+/// from SQLite via [`Store::for_each_entry_utf8`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct EntryUtf8View<'a> {
+    pub id: FileId,
+    pub parent_id: FileId,
+    pub name_bytes: &'a [u8],
+    pub size_bytes: u64,
+    pub allocated_size_bytes: u64,
+    pub allocated_size_known: bool,
+    pub creation_time: u64,
+    pub last_modified_time: u64,
+    pub last_access_time: u64,
+    pub attributes: u32,
+}
+
 /// Durable SQLite WAL store for indexed NTFS volume entries and metadata.
 pub struct Store {
     conn: Option<Connection>,
@@ -376,7 +393,9 @@ impl Store {
             let conn = self.conn.as_ref().expect("connection open");
             let ok = exec_sql(conn, "PRAGMA journal_mode=WAL;")
                 && exec_sql(conn, "PRAGMA synchronous=NORMAL;")
-                && exec_sql(conn, "PRAGMA foreign_keys=ON;");
+                && exec_sql(conn, "PRAGMA foreign_keys=ON;")
+                && exec_sql(conn, "PRAGMA cache_size=-65536;")
+                && exec_sql(conn, "PRAGMA temp_store=MEMORY;");
             if ok && !is_in_memory_database_path(db_path_utf8) {
                 let _ = exec_sql(conn, &format!("PRAGMA mmap_size={K_MMAP_SIZE_BYTES};"));
             }
@@ -1240,6 +1259,106 @@ impl Store {
         }
     }
 
+    /// Streams every entry on `volume_row_id` as a borrowed zero-allocation UTF-8 view
+    /// directly from SQLite without intermediate UTF-16 `Vec<u16>` allocations.
+    pub fn for_each_entry_utf8(
+        &self,
+        volume_row_id: VolumeRowId,
+        mut visitor: impl FnMut(&EntryUtf8View<'_>),
+    ) -> bool {
+        self.for_each_entry_utf8_until(volume_row_id, |view| {
+            visitor(view);
+            true
+        })
+    }
+
+    /// Streams entries on `volume_row_id` as borrowed UTF-8 views until `visitor` returns `false`.
+    pub fn for_each_entry_utf8_until(
+        &self,
+        volume_row_id: VolumeRowId,
+        mut visitor: impl FnMut(&EntryUtf8View<'_>) -> bool,
+    ) -> bool {
+        let Some(conn) = self.conn.as_ref() else {
+            return false;
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT frn_low, frn_high, parent_frn_low, parent_frn_high, name, size_bytes, \
+             allocated_size_bytes, creation_time, last_modified_time, last_access_time, attributes \
+             FROM entries WHERE volume_id=?1;",
+        ) else {
+            return false;
+        };
+        let Ok(mut rows) = stmt.query(params![volume_row_id.0]) else {
+            return false;
+        };
+        loop {
+            match rows.next() {
+                Ok(Some(row)) => {
+                    let Ok(frn_low) = row.get::<_, i64>(0) else {
+                        return false;
+                    };
+                    let Ok(frn_high) = row.get::<_, i64>(1) else {
+                        return false;
+                    };
+                    let Ok(parent_low) = row.get::<_, i64>(2) else {
+                        return false;
+                    };
+                    let Ok(parent_high) = row.get::<_, i64>(3) else {
+                        return false;
+                    };
+                    let Ok(name_ref) = row.get_ref(4) else {
+                        return false;
+                    };
+                    let name_bytes = match name_ref {
+                        rusqlite::types::ValueRef::Text(b) => b,
+                        rusqlite::types::ValueRef::Blob(b) => b,
+                        _ => &[],
+                    };
+                    let Ok(size_bytes) = row.get::<_, i64>(5) else {
+                        return false;
+                    };
+                    let Ok(alloc_col) = row.get::<_, Option<i64>>(6) else {
+                        return false;
+                    };
+                    let (allocated_size_known, allocated_size_bytes) = match alloc_col {
+                        Some(v) => (true, v as u64),
+                        None => (false, 0),
+                    };
+                    let Ok(creation_time) = row.get::<_, i64>(7) else {
+                        return false;
+                    };
+                    let Ok(last_modified_time) = row.get::<_, i64>(8) else {
+                        return false;
+                    };
+                    let Ok(last_access_time) = row.get::<_, i64>(9) else {
+                        return false;
+                    };
+                    let Ok(attributes) = row.get::<_, i64>(10) else {
+                        return false;
+                    };
+
+                    let view = EntryUtf8View {
+                        id: FileId::new(frn_low as u64, frn_high as u64),
+                        parent_id: FileId::new(parent_low as u64, parent_high as u64),
+                        name_bytes,
+                        size_bytes: size_bytes as u64,
+                        allocated_size_bytes,
+                        allocated_size_known,
+                        creation_time: creation_time as u64,
+                        last_modified_time: last_modified_time as u64,
+                        last_access_time: last_access_time as u64,
+                        attributes: attributes as u32,
+                    };
+                    if !visitor(&view) {
+                        return true;
+                    }
+                }
+                Ok(None) => return true,
+                Err(_) => return false,
+            }
+        }
+    }
+
     pub fn find_entry(&self, volume_row_id: VolumeRowId, frn: FileId) -> Option<EntryRecord> {
         let conn = self.conn.as_ref()?;
         conn.query_row(
@@ -1398,13 +1517,18 @@ pub(crate) fn read_entry_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<Ent
     })
 }
 
-pub(crate) fn utf16_to_utf8(units: &[u16]) -> String {
+fn utf16_into_utf8(units: &[u16], out: &mut String) {
+    out.clear();
     if units.iter().all(|&u| u <= 0x7F) {
-        let bytes: Vec<u8> = units.iter().map(|&u| u as u8).collect();
-        // SAFETY: Every byte is `<= 0x7F`, which is guaranteed valid UTF-8.
-        return unsafe { String::from_utf8_unchecked(bytes) };
+        out.reserve(units.len());
+        // SAFETY: Every code unit is `<= 0x7F`, so writing each low byte yields valid UTF-8.
+        let buf = unsafe { out.as_mut_vec() };
+        buf.extend(units.iter().map(|&u| u as u8));
+        return;
     }
-    String::from_utf16_lossy(units)
+    for decoded in char::decode_utf16(units.iter().copied()) {
+        out.push(decoded.unwrap_or(char::REPLACEMENT_CHARACTER));
+    }
 }
 
 pub(crate) fn utf8_bytes_to_utf16(bytes: &[u8]) -> Vec<u16> {
@@ -1414,25 +1538,22 @@ pub(crate) fn utf8_bytes_to_utf16(bytes: &[u8]) -> Vec<u16> {
     String::from_utf8_lossy(bytes).encode_utf16().collect()
 }
 
-pub(crate) fn fold_ascii_utf8(utf8: &str) -> String {
-    if utf8.bytes().all(|b| !b.is_ascii_uppercase()) {
-        return utf8.to_owned();
+#[inline]
+fn fold_ascii_utf8_cow(utf8: &str) -> Cow<'_, str> {
+    if !utf8.bytes().any(|b| b.is_ascii_uppercase()) {
+        return Cow::Borrowed(utf8);
     }
-    let mut out = String::with_capacity(utf8.len());
-    for b in utf8.bytes() {
-        out.push(b.to_ascii_lowercase() as char);
-    }
-    // Wait: if utf8 has multibyte chars, `b.to_ascii_lowercase()` on raw bytes > 0x7F
-    // leaves them unchanged, which preserves UTF-8 validity!
-    // Use `from_utf8_unchecked` over `Vec<u8>` to avoid char-by-char re-encoding.
-    let _ = out;
     let bytes: Vec<u8> = utf8
         .bytes()
         .map(|b| if b.is_ascii_uppercase() { b + 0x20 } else { b })
         .collect();
     // SAFETY: Transforming ASCII `A..=Z` (`0x41..=0x5A`) to `a..=z` (`0x61..=0x7A`)
     // preserves all multi-byte UTF-8 sequences verbatim and produces valid UTF-8.
-    unsafe { String::from_utf8_unchecked(bytes) }
+    Cow::Owned(unsafe { String::from_utf8_unchecked(bytes) })
+}
+
+pub(crate) fn fold_ascii_utf8(utf8: &str) -> String {
+    fold_ascii_utf8_cow(utf8).into_owned()
 }
 
 pub(crate) fn exec_sql(conn: &Connection, sql: &str) -> bool {
@@ -1593,13 +1714,13 @@ fn table_has_column(conn: &Connection, table: &str, column: &str) -> rusqlite::R
 
 struct CandidateStatements<'conn, 't> {
     map_upsert: rusqlite::Statement<'conn>,
-    lookup: rusqlite::Statement<'conn>,
-    terms_update: rusqlite::Statement<'conn>,
     terms_insert: rusqlite::Statement<'conn>,
-    mark_exception: rusqlite::Statement<'conn>,
-    clear_exception: rusqlite::Statement<'conn>,
-    clear_term: rusqlite::Statement<'conn>,
-    clear_map: rusqlite::Statement<'conn>,
+    lookup: Option<rusqlite::Statement<'conn>>,
+    terms_update: Option<rusqlite::Statement<'conn>>,
+    mark_exception: Option<rusqlite::Statement<'conn>>,
+    clear_exception: Option<rusqlite::Statement<'conn>>,
+    clear_term: Option<rusqlite::Statement<'conn>>,
+    clear_map: Option<rusqlite::Statement<'conn>>,
     timings: Option<&'t mut OpenPhaseTimings>,
 }
 
@@ -1613,28 +1734,91 @@ impl<'conn, 't> CandidateStatements<'conn, 't> {
                 "INSERT INTO entry_name_index_map(volume_id, frn_low, frn_high) VALUES(?1,?2,?3) \
                  ON CONFLICT(volume_id, frn_low, frn_high) DO NOTHING;",
             )?,
-            lookup: conn.prepare(
-                "SELECT term_rowid FROM entry_name_index_map \
-                 WHERE volume_id=?1 AND frn_low=?2 AND frn_high=?3;",
-            )?,
-            terms_update: conn
-                .prepare("UPDATE entry_name_terms SET name_folded=?1 WHERE rowid=?2;")?,
             terms_insert: conn
                 .prepare("INSERT INTO entry_name_terms(rowid, name_folded) VALUES(?1,?2);")?,
-            mark_exception: conn
-                .prepare("INSERT OR IGNORE INTO entry_name_exceptions(term_rowid) VALUES(?1);")?,
-            clear_exception: conn
-                .prepare("DELETE FROM entry_name_exceptions WHERE term_rowid=?1;")?,
-            clear_term: conn.prepare("DELETE FROM entry_name_terms WHERE rowid=?1;")?,
-            clear_map: conn.prepare("DELETE FROM entry_name_index_map WHERE term_rowid=?1;")?,
+            lookup: None,
+            terms_update: None,
+            mark_exception: None,
+            clear_exception: None,
+            clear_term: None,
+            clear_map: None,
             timings,
         })
     }
+
+    fn lookup_stmt(
+        &mut self,
+        conn: &'conn Connection,
+    ) -> rusqlite::Result<&mut rusqlite::Statement<'conn>> {
+        if self.lookup.is_none() {
+            self.lookup = Some(conn.prepare(
+                "SELECT term_rowid FROM entry_name_index_map \
+                 WHERE volume_id=?1 AND frn_low=?2 AND frn_high=?3;",
+            )?);
+        }
+        Ok(self.lookup.as_mut().expect("prepared"))
+    }
+
+    fn terms_update_stmt(
+        &mut self,
+        conn: &'conn Connection,
+    ) -> rusqlite::Result<&mut rusqlite::Statement<'conn>> {
+        if self.terms_update.is_none() {
+            self.terms_update =
+                Some(conn.prepare("UPDATE entry_name_terms SET name_folded=?1 WHERE rowid=?2;")?);
+        }
+        Ok(self.terms_update.as_mut().expect("prepared"))
+    }
+
+    fn mark_exception_stmt(
+        &mut self,
+        conn: &'conn Connection,
+    ) -> rusqlite::Result<&mut rusqlite::Statement<'conn>> {
+        if self.mark_exception.is_none() {
+            self.mark_exception =
+                Some(conn.prepare(
+                    "INSERT OR IGNORE INTO entry_name_exceptions(term_rowid) VALUES(?1);",
+                )?);
+        }
+        Ok(self.mark_exception.as_mut().expect("prepared"))
+    }
+
+    fn clear_exception_stmt(
+        &mut self,
+        conn: &'conn Connection,
+    ) -> rusqlite::Result<&mut rusqlite::Statement<'conn>> {
+        if self.clear_exception.is_none() {
+            self.clear_exception =
+                Some(conn.prepare("DELETE FROM entry_name_exceptions WHERE term_rowid=?1;")?);
+        }
+        Ok(self.clear_exception.as_mut().expect("prepared"))
+    }
+
+    fn clear_term_stmt(
+        &mut self,
+        conn: &'conn Connection,
+    ) -> rusqlite::Result<&mut rusqlite::Statement<'conn>> {
+        if self.clear_term.is_none() {
+            self.clear_term = Some(conn.prepare("DELETE FROM entry_name_terms WHERE rowid=?1;")?);
+        }
+        Ok(self.clear_term.as_mut().expect("prepared"))
+    }
+
+    fn clear_map_stmt(
+        &mut self,
+        conn: &'conn Connection,
+    ) -> rusqlite::Result<&mut rusqlite::Statement<'conn>> {
+        if self.clear_map.is_none() {
+            self.clear_map =
+                Some(conn.prepare("DELETE FROM entry_name_index_map WHERE term_rowid=?1;")?);
+        }
+        Ok(self.clear_map.as_mut().expect("prepared"))
+    }
 }
 
-fn candidate_index_upsert(
-    conn: &Connection,
-    stmts: &mut CandidateStatements<'_, '_>,
+fn candidate_index_upsert<'conn>(
+    conn: &'conn Connection,
+    stmts: &mut CandidateStatements<'conn, '_>,
     key: EntryKey,
     name_utf8: &str,
     name_utf16: &[u16],
@@ -1651,75 +1835,106 @@ fn candidate_index_upsert(
     let frn_low = key.frn.low;
     let frn_high = key.frn.high;
 
-    let map_start = Instant::now();
-    if stmts
-        .map_upsert
-        .execute(params![volume_row_id, frn_low as i64, frn_high as i64])
-        .is_err()
-    {
-        return false;
-    }
-    let term_rowid: Option<i64> = match stmts
-        .lookup
-        .query_row(
-            params![volume_row_id, frn_low as i64, frn_high as i64],
-            |row| row.get(0),
-        )
-        .optional()
-    {
-        Ok(v) => v,
-        Err(_) => return false,
+    let map_start = stmts.timings.as_ref().map(|_| Instant::now());
+    let inserted =
+        match stmts
+            .map_upsert
+            .execute(params![volume_row_id, frn_low as i64, frn_high as i64])
+        {
+            Ok(n) => n,
+            Err(_) => return false,
+        };
+    let (term_rowid, is_fresh_map_row) = if inserted > 0 {
+        (conn.last_insert_rowid(), true)
+    } else {
+        let Ok(lookup) = stmts.lookup_stmt(conn) else {
+            return false;
+        };
+        let rowid: Option<i64> = match lookup
+            .query_row(
+                params![volume_row_id, frn_low as i64, frn_high as i64],
+                |row| row.get(0),
+            )
+            .optional()
+        {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        let Some(rowid) = rowid else {
+            return false;
+        };
+        (rowid, false)
     };
-    let Some(term_rowid) = term_rowid else {
-        return false;
-    };
-    if let Some(t) = stmts.timings.as_deref_mut() {
-        t.candidate_map_ms += elapsed_ms(map_start);
+    if let (Some(t), Some(t0)) = (stmts.timings.as_deref_mut(), map_start) {
+        t.candidate_map_ms += elapsed_ms(t0);
         t.candidate_rows_processed += 1;
     }
     if !update_name {
         return true;
     }
 
-    let terms_start = Instant::now();
-    let folded = fold_ascii_utf8(name_utf8);
-    if stmts
-        .terms_update
-        .execute(params![&folded, term_rowid])
-        .is_err()
-    {
-        return false;
-    }
-    let is_new_row = conn.changes() == 0;
-    if is_new_row
-        && stmts
+    let terms_start = stmts.timings.as_ref().map(|_| Instant::now());
+    let folded = fold_ascii_utf8_cow(name_utf8);
+    let is_new_row = if is_fresh_map_row {
+        if stmts
             .terms_insert
-            .execute(params![term_rowid, &folded])
+            .execute(params![term_rowid, folded.as_ref()])
             .is_err()
-    {
-        return false;
-    }
-    if let Some(t) = stmts.timings.as_deref_mut() {
-        t.candidate_terms_ms += elapsed_ms(terms_start);
-    }
-
-    let exception_start = Instant::now();
-    let exceptional = name_requires_candidate_side_set(name_utf16);
-    if exceptional {
-        if stmts.mark_exception.execute(params![term_rowid]).is_err() {
+        {
             return false;
         }
-    } else if !is_new_row && stmts.clear_exception.execute(params![term_rowid]).is_err() {
-        return false;
+        true
+    } else {
+        let Ok(terms_update) = stmts.terms_update_stmt(conn) else {
+            return false;
+        };
+        if terms_update
+            .execute(params![folded.as_ref(), term_rowid])
+            .is_err()
+        {
+            return false;
+        }
+        let created = conn.changes() == 0;
+        if created
+            && stmts
+                .terms_insert
+                .execute(params![term_rowid, folded.as_ref()])
+                .is_err()
+        {
+            return false;
+        }
+        created
+    };
+    if let (Some(t), Some(t0)) = (stmts.timings.as_deref_mut(), terms_start) {
+        t.candidate_terms_ms += elapsed_ms(t0);
     }
-    if let Some(t) = stmts.timings.as_deref_mut() {
-        t.candidate_exception_ms += elapsed_ms(exception_start);
+
+    let exception_start = stmts.timings.as_ref().map(|_| Instant::now());
+    let exceptional = name_requires_candidate_side_set(name_utf16);
+    if exceptional {
+        let Ok(mark_exception) = stmts.mark_exception_stmt(conn) else {
+            return false;
+        };
+        if mark_exception.execute(params![term_rowid]).is_err() {
+            return false;
+        }
+    } else if !is_new_row {
+        let Ok(clear_exception) = stmts.clear_exception_stmt(conn) else {
+            return false;
+        };
+        if clear_exception.execute(params![term_rowid]).is_err() {
+            return false;
+        }
+    }
+    if let (Some(t), Some(t0)) = (stmts.timings.as_deref_mut(), exception_start) {
+        t.candidate_exception_ms += elapsed_ms(t0);
     }
     true
 }
 
-fn candidate_index_remove(
-    stmts: &mut CandidateStatements<'_, '_>,
+fn candidate_index_remove<'conn>(
+    conn: &'conn Connection,
+    stmts: &mut CandidateStatements<'conn, '_>,
     volume_row_id: i64,
     frn_low: u64,
     frn_high: u64,
@@ -1730,8 +1945,10 @@ fn candidate_index_remove(
     if candidate_fault_fire() {
         return false;
     }
-    let term_rowid: Option<i64> = match stmts
-        .lookup
+    let Ok(lookup) = stmts.lookup_stmt(conn) else {
+        return false;
+    };
+    let term_rowid: Option<i64> = match lookup
         .query_row(
             params![volume_row_id, frn_low as i64, frn_high as i64],
             |row| row.get(0),
@@ -1744,9 +1961,22 @@ fn candidate_index_remove(
     let Some(term_rowid) = term_rowid else {
         return true;
     };
-    stmts.clear_exception.execute(params![term_rowid]).is_ok()
-        && stmts.clear_term.execute(params![term_rowid]).is_ok()
-        && stmts.clear_map.execute(params![term_rowid]).is_ok()
+    let Ok(clear_exception) = stmts.clear_exception_stmt(conn) else {
+        return false;
+    };
+    if clear_exception.execute(params![term_rowid]).is_err() {
+        return false;
+    }
+    let Ok(clear_term) = stmts.clear_term_stmt(conn) else {
+        return false;
+    };
+    if clear_term.execute(params![term_rowid]).is_err() {
+        return false;
+    }
+    let Ok(clear_map) = stmts.clear_map_stmt(conn) else {
+        return false;
+    };
+    clear_map.execute(params![term_rowid]).is_ok()
 }
 
 fn candidate_index_remove_volume(conn: &Connection, volume_row_id: i64) -> bool {
@@ -1857,6 +2087,7 @@ fn rebuild_candidate_index(conn: &Connection, mut timings: Option<&mut OpenPhase
                 return false;
             };
             let mut vol_ok = true;
+            let mut u16_scratch: Vec<u16> = Vec::with_capacity(64);
             loop {
                 match rows.next() {
                     Ok(Some(row)) => {
@@ -1867,19 +2098,38 @@ fn rebuild_candidate_index(conn: &Connection, mut timings: Option<&mut OpenPhase
                             Ok(rusqlite::types::ValueRef::Blob(b)) => b,
                             _ => &[],
                         };
-                        let name_utf8 = String::from_utf8_lossy(name_bytes);
-                        let name_utf16 = utf8_bytes_to_utf16(name_bytes);
-                        if !candidate_index_upsert(
-                            conn,
-                            &mut candidate_stmts,
-                            EntryKey::new(
-                                VolumeRowId(volume_row_id),
-                                FileId::new(frn_low, frn_high),
-                            ),
-                            &name_utf8,
-                            &name_utf16,
-                            true,
-                        ) {
+                        let ok_row = if name_bytes.is_ascii() {
+                            // SAFETY: `name_bytes.is_ascii()` guarantees valid UTF-8 and zero
+                            // units `> 0x7F`, so `name_requires_candidate_side_set` is false.
+                            let name_utf8 = unsafe { std::str::from_utf8_unchecked(name_bytes) };
+                            candidate_index_upsert(
+                                conn,
+                                &mut candidate_stmts,
+                                EntryKey::new(
+                                    VolumeRowId(volume_row_id),
+                                    FileId::new(frn_low, frn_high),
+                                ),
+                                name_utf8,
+                                &[],
+                                true,
+                            )
+                        } else {
+                            let name_utf8 = String::from_utf8_lossy(name_bytes);
+                            u16_scratch.clear();
+                            u16_scratch.extend(name_utf8.encode_utf16());
+                            candidate_index_upsert(
+                                conn,
+                                &mut candidate_stmts,
+                                EntryKey::new(
+                                    VolumeRowId(volume_row_id),
+                                    FileId::new(frn_low, frn_high),
+                                ),
+                                &name_utf8,
+                                &u16_scratch,
+                                true,
+                            )
+                        };
+                        if !ok_row {
                             vol_ok = false;
                             break;
                         }
@@ -1956,15 +2206,12 @@ fn apply_batch_inner(
     ) else {
         return false;
     };
-    let Ok(mut remove) =
-        conn.prepare("DELETE FROM entries WHERE volume_id=?1 AND frn_low=?2 AND frn_high=?3;")
-    else {
-        return false;
-    };
+    let mut remove: Option<rusqlite::Statement<'_>> = None;
     let Ok(mut candidate_stmts) = CandidateStatements::prepare(conn, None) else {
         return false;
     };
 
+    let mut name_utf8_buf = String::with_capacity(128);
     for change in changes {
         match change.kind {
             EntryChangeKind::Upsert => {
@@ -1979,11 +2226,11 @@ fn apply_batch_inner(
                 let has_access = fields.has(EntryFieldMask::LAST_ACCESS_TIME);
                 let has_attributes = fields.has(EntryFieldMask::ATTRIBUTES);
 
-                let name_utf8 = if has_name {
-                    utf16_to_utf8(&record.name)
+                if has_name {
+                    utf16_into_utf8(&record.name, &mut name_utf8_buf);
                 } else {
-                    String::new()
-                };
+                    name_utf8_buf.clear();
+                }
                 let alloc_param: Option<i64> = if has_allocated && record.allocated_size_known {
                     Some(record.allocated_size_bytes as i64)
                 } else {
@@ -2005,7 +2252,7 @@ fn apply_batch_inner(
                         } else {
                             0
                         },
-                        &name_utf8,
+                        name_utf8_buf.as_str(),
                         if has_size {
                             record.size_bytes as i64
                         } else {
@@ -2042,7 +2289,7 @@ fn apply_batch_inner(
                     conn,
                     &mut candidate_stmts,
                     EntryKey::new(volume_row_id, record.id),
-                    &name_utf8,
+                    name_utf8_buf.as_str(),
                     &record.name,
                     has_name,
                 ) {
@@ -2050,7 +2297,18 @@ fn apply_batch_inner(
                 }
             }
             EntryChangeKind::Remove => {
-                if remove
+                let remove_stmt = match remove.as_mut() {
+                    Some(s) => s,
+                    None => {
+                        let Ok(s) = conn.prepare(
+                            "DELETE FROM entries WHERE volume_id=?1 AND frn_low=?2 AND frn_high=?3;",
+                        ) else {
+                            return false;
+                        };
+                        remove.insert(s)
+                    }
+                };
+                if remove_stmt
                     .execute(params![
                         volume_row_id.0,
                         change.record.id.low as i64,
@@ -2061,6 +2319,7 @@ fn apply_batch_inner(
                     return false;
                 }
                 if !candidate_index_remove(
+                    conn,
                     &mut candidate_stmts,
                     volume_row_id.0,
                     change.record.id.low,
@@ -2121,4 +2380,121 @@ fn database_file_size(path_utf8: &str) -> u64 {
     std::fs::metadata(Path::new(path_utf8))
         .map(|m| m.len())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn fold_ascii_utf8_preserves_multibyte_and_folds_ascii() {
+        assert_eq!(fold_ascii_utf8("already_lower.rs"), "already_lower.rs");
+        assert_eq!(fold_ascii_utf8("MixedCase_FILE.TXT"), "mixedcase_file.txt");
+        assert_eq!(fold_ascii_utf8("Café_REPORT.md"), "café_report.md");
+    }
+
+    #[test]
+    fn for_each_entry_utf8_matches_for_each_entry_and_updates_candidate_index() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db = tmp.path().join("utf8_stream.db");
+        let mut store = Store::new();
+        assert!(store.open(&db.to_string_lossy()).opened);
+        let (vol, created) = store
+            .get_or_create_volume(&VolumeKey::new([0x11; 16], 123))
+            .expect("vol");
+        assert!(created);
+
+        let batch = vec![
+            EntryChange::upsert(EntryRecord {
+                id: FileId::from_ntfs(5),
+                parent_id: FileId::from_ntfs(5),
+                name: "C:".encode_utf16().collect(),
+                size_bytes: 0,
+                allocated_size_bytes: 0,
+                allocated_size_known: false,
+                attributes: K_FILE_ATTRIBUTE_DIRECTORY,
+                ..Default::default()
+            }),
+            EntryChange::upsert(EntryRecord {
+                id: FileId::from_ntfs(10),
+                parent_id: FileId::from_ntfs(5),
+                name: "Alpha_Report.TXT".encode_utf16().collect(),
+                size_bytes: 1234,
+                allocated_size_bytes: 0,
+                allocated_size_known: true,
+                creation_time: 10,
+                last_modified_time: 20,
+                last_access_time: 30,
+                attributes: 0x20,
+            }),
+            EntryChange::upsert(EntryRecord {
+                id: FileId::from_ntfs(11),
+                parent_id: FileId::from_ntfs(5),
+                name: "Café_Notes.md".encode_utf16().collect(),
+                size_bytes: 5678,
+                allocated_size_bytes: 8192,
+                allocated_size_known: true,
+                creation_time: 11,
+                last_modified_time: 21,
+                last_access_time: 31,
+                attributes: 0x20,
+            }),
+        ];
+        assert!(store.apply_batch(vol, &batch));
+
+        // Update existing entry (exercises conflict path in candidate_index_upsert).
+        let update = vec![EntryChange::upsert(EntryRecord {
+            id: FileId::from_ntfs(10),
+            parent_id: FileId::from_ntfs(5),
+            name: "Renamed_Report.rs".encode_utf16().collect(),
+            size_bytes: 4321,
+            allocated_size_bytes: 4096,
+            allocated_size_known: true,
+            creation_time: 10,
+            last_modified_time: 25,
+            last_access_time: 35,
+            attributes: 0x20,
+        })];
+        assert!(store.apply_batch(vol, &update));
+
+        let mut via_u16 = Vec::new();
+        assert!(store.for_each_entry(vol, |r| via_u16.push(r.clone())));
+
+        let mut via_utf8 = Vec::new();
+        assert!(store.for_each_entry_utf8(vol, |v| {
+            via_utf8.push(EntryRecord {
+                id: v.id,
+                parent_id: v.parent_id,
+                name: utf8_bytes_to_utf16(v.name_bytes),
+                size_bytes: v.size_bytes,
+                allocated_size_bytes: v.allocated_size_bytes,
+                allocated_size_known: v.allocated_size_known,
+                creation_time: v.creation_time,
+                last_modified_time: v.last_modified_time,
+                last_access_time: v.last_access_time,
+                attributes: v.attributes,
+            });
+        }));
+        assert_eq!(via_utf8, via_u16);
+
+        // Early termination check.
+        let mut seen = 0usize;
+        assert!(store.for_each_entry_utf8_until(vol, |_| {
+            seen += 1;
+            false
+        }));
+        assert_eq!(seen, 1);
+
+        // Candidate search on renamed row via read session.
+        let mut session = store.open_read_session().expect("read session");
+        let mut cands = Vec::new();
+        assert!(
+            session.for_each_entry_with_ascii_name_until(vol, "renamed_report", |rec| {
+                cands.push(rec.id);
+                true
+            },)
+        );
+        assert_eq!(cands, vec![FileId::from_ntfs(10)]);
+    }
 }
