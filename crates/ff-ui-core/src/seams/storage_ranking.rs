@@ -121,6 +121,15 @@ pub const fn storage_ranking_refreshing_status_text(indexed: bool) -> &'static s
     }
 }
 
+#[inline]
+fn windows_path_equal_fast(left: &str, right: &str) -> bool {
+    if left.is_ascii() && right.is_ascii() {
+        left.eq_ignore_ascii_case(right)
+    } else {
+        windows_path_equal(left, right)
+    }
+}
+
 #[must_use]
 pub fn storage_ranking_contains(scope: &StorageRankingScope, folder: &str) -> bool {
     if scope.match_path.is_empty() {
@@ -133,7 +142,7 @@ pub fn storage_ranking_contains(scope: &StorageRankingScope, folder: &str) -> bo
         return false;
     }
     let prefix = &normalized.match_path[..scope.match_path.len()];
-    if !windows_path_equal(&scope.match_path, prefix) {
+    if !windows_path_equal_fast(&scope.match_path, prefix) {
         return false;
     }
     normalized.match_path.len() == scope.match_path.len()
@@ -240,6 +249,21 @@ impl PartialOrd for MinHeapItem {
     }
 }
 
+#[inline]
+fn is_valid_ranking_entry_name_u16(name: &[u16]) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    if (name.len() == 1 && name[0] == b'.' as u16)
+        || (name.len() == 2 && name[0] == b'.' as u16 && name[1] == b'.' as u16)
+    {
+        return false;
+    }
+    !name
+        .iter()
+        .any(|&u| u == b'\\' as u16 || u == b'/' as u16 || u == b':' as u16)
+}
+
 #[must_use]
 pub fn rank_known_storage_snapshot<F>(
     snapshot: &BTreeMap<String, SnapshotDirectory>,
@@ -251,6 +275,7 @@ where
 {
     let mut heap: BinaryHeap<MinHeapItem> = BinaryHeap::with_capacity(K_STORAGE_RANKING_LIMIT + 1);
     let mut total_matched = 0usize;
+    let mut min_top_size = 0u64;
 
     for (folder, directory) in snapshot {
         if cancelled() {
@@ -261,22 +286,22 @@ where
                 total_matched: 0,
             };
         }
+        // `storage_ranking_contains` validates `normalize_storage_ranking_scope(folder).is_some()`.
         if directory.status != DirectoryEnumerationStatus::Success
             || !storage_ranking_contains(scope, folder)
         {
             continue;
         }
         for entry in &directory.entries {
-            if entry.is_directory {
-                continue;
-            }
-            let name = String::from_utf16_lossy(&entry.name);
-            if storage_ranking_item_path(folder, &name).is_empty() {
+            if entry.is_directory || !is_valid_ranking_entry_name_u16(&entry.name) {
                 continue;
             }
             total_matched += 1;
+            if heap.len() >= K_STORAGE_RANKING_LIMIT && entry.size_bytes <= min_top_size {
+                continue;
+            }
             let item = StorageRankingItem {
-                name,
+                name: String::from_utf16_lossy(&entry.name),
                 folder: folder.clone(),
                 size_bytes: entry.size_bytes,
                 modified_time: entry.last_modified_time,
@@ -290,11 +315,18 @@ where
             };
             if heap.len() < K_STORAGE_RANKING_LIMIT {
                 heap.push(MinHeapItem(item));
-            } else if let Some(smallest) = heap.peek()
-                && item.size_bytes > smallest.0.size_bytes
-            {
-                heap.pop();
-                heap.push(MinHeapItem(item));
+                if heap.len() == K_STORAGE_RANKING_LIMIT
+                    && let Some(smallest) = heap.peek()
+                {
+                    min_top_size = smallest.0.size_bytes;
+                }
+            } else {
+                if let Some(mut smallest) = heap.peek_mut() {
+                    *smallest = MinHeapItem(item);
+                }
+                if let Some(next_smallest) = heap.peek() {
+                    min_top_size = next_smallest.0.size_bytes;
+                }
             }
         }
     }
@@ -328,4 +360,54 @@ pub fn storage_ranking_status_text(count: usize, indexed: bool, truncated: bool)
         "up to 100 logical sizes"
     };
     format!("{prefix}{count}; subfolders included; {tail}; sorting affects displayed rows")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ff_protocol::snapshot_format::SnapshotDirectoryEntry;
+
+    #[test]
+    fn ranking_filters_invalid_names_and_breaks_ties_deterministically() {
+        let mut snap = BTreeMap::new();
+        let make_entry = |name: &str, size: u64, is_dir: bool| SnapshotDirectoryEntry {
+            name: name.encode_utf16().collect(),
+            size_bytes: size,
+            is_directory: is_dir,
+            ..SnapshotDirectoryEntry::default()
+        };
+        let mut entries = vec![
+            make_entry("", 9999, false),
+            make_entry(".", 9999, false),
+            make_entry("..", 9999, false),
+            make_entry("bad\\name", 9999, false),
+            make_entry("bad/name", 9999, false),
+            make_entry("bad:name", 9999, false),
+            make_entry("subdir", 9999, true),
+        ];
+        for i in 0..150u64 {
+            entries.push(make_entry(&format!("f_{i:03}.bin"), i * 10, false));
+        }
+        // Duplicate max size to check tie-breaking
+        entries.push(make_entry("a_tie.bin", 1490, false));
+        snap.insert(
+            r"C:\Work\Sub".to_owned(),
+            SnapshotDirectory {
+                status: DirectoryEnumerationStatus::Success,
+                entries,
+                ..SnapshotDirectory::default()
+            },
+        );
+        let scope = normalize_storage_ranking_scope(r"c:\work").expect("scope");
+        let resp = rank_known_storage_snapshot(&snap, &scope, || false);
+        assert!(!resp.cancelled);
+        assert!(resp.truncated);
+        assert_eq!(resp.total_matched, 151);
+        assert_eq!(resp.items.len(), K_STORAGE_RANKING_LIMIT);
+        assert_eq!(resp.items[0].size_bytes, 1490);
+        assert_eq!(resp.items[0].name, "a_tie.bin");
+        assert_eq!(resp.items[1].size_bytes, 1490);
+        assert_eq!(resp.items[1].name, "f_149.bin");
+        assert_eq!(resp.items[99].size_bytes, 510);
+    }
 }

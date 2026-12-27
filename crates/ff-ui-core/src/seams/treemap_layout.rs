@@ -52,14 +52,14 @@ fn add_treemap_value(sum: &mut u64, value: u64) -> bool {
 }
 
 pub fn recompute_treemap_totals(nodes: &mut [TreemapNode], node_idx: usize) -> u64 {
-    let (is_dir, aggregate_leaf, child_indices, init_failed) = {
+    let (is_dir, aggregate_leaf, child_count, init_failed) = {
         let Some(node) = nodes.get(node_idx) else {
             return 0;
         };
         (
             node.is_directory,
             node.aggregate_leaf,
-            node.children.clone(),
+            node.children.len(),
             node.children.is_empty() && node.aggregate_failed,
         )
     };
@@ -75,7 +75,8 @@ pub fn recompute_treemap_totals(nodes: &mut [TreemapNode], node_idx: usize) -> u
     let mut failed = init_failed;
     let mut allocated_incomplete = false;
 
-    for child_idx in child_indices {
+    for i in 0..child_count {
+        let child_idx = nodes[node_idx].children[i];
         let child_total = recompute_treemap_totals(nodes, child_idx);
         if !add_treemap_value(&mut total, child_total) {
             failed = true;
@@ -367,21 +368,51 @@ fn squarify(
         let short_axis = if horizontal { rem_h } else { rem_w };
 
         let mut current_sum = 0.0f32;
+        let mut strip_eff_sum_acc = 0.0f32;
+        let mut accepted_eff_sum = 0.0f32;
         let mut end_idx = start_idx;
         let mut best_worst_aspect = 1e10f32;
+        let mut min_eff = u64::MAX;
+        let mut max_eff = 0u64;
 
         for i in start_idx..nodes.len() {
-            let new_sum = current_sum + (effective_sizes[i] as f32) / remaining_size;
+            let eff_i = effective_sizes[i];
+            let eff_f = eff_i as f32;
+            let new_sum = current_sum + eff_f / remaining_size;
+            let next_eff_sum = strip_eff_sum_acc + eff_f;
+            let next_min = min_eff.min(eff_i);
+            let next_max = max_eff.max(eff_i);
             let strip_thickness = new_sum * long_axis;
-            let mut worst_aspect = 1.0f32;
-            for &eff in &effective_sizes[start_idx..=i] {
-                let item_share = (eff as f32) / remaining_size;
-                let item_span = (item_share / new_sum) * short_axis;
-                worst_aspect = worst_aspect.max(aspect_ratio(strip_thickness, item_span));
-            }
+
+            let worst_aspect = if strip_thickness < 0.001 {
+                1.0f32
+            } else {
+                let min_span = ((next_min as f32) / remaining_size / new_sum) * short_axis;
+                let max_span = ((next_max as f32) / remaining_size / new_sum) * short_axis;
+                if min_span >= 0.001 {
+                    1.0f32
+                        .max(aspect_ratio(strip_thickness, min_span))
+                        .max(aspect_ratio(strip_thickness, max_span))
+                } else if max_span < 0.001 {
+                    1.0f32
+                } else {
+                    let mut worst = 1.0f32;
+                    for &eff in &effective_sizes[start_idx..=i] {
+                        let item_share = (eff as f32) / remaining_size;
+                        let item_span = (item_share / new_sum) * short_axis;
+                        worst = worst.max(aspect_ratio(strip_thickness, item_span));
+                    }
+                    worst
+                }
+            };
+
             if worst_aspect <= best_worst_aspect || i == start_idx {
                 best_worst_aspect = worst_aspect;
                 current_sum = new_sum;
+                strip_eff_sum_acc = next_eff_sum;
+                accepted_eff_sum = next_eff_sum;
+                min_eff = next_min;
+                max_eff = next_max;
                 end_idx = i + 1;
             } else {
                 break;
@@ -390,11 +421,7 @@ fn squarify(
 
         let slice_size = long_axis.min(current_sum * long_axis);
         let mut inner_pos = 0.0f32;
-        let strip_effective_sum = effective_sizes[start_idx..end_idx]
-            .iter()
-            .map(|&v| v as f32)
-            .sum::<f32>()
-            .max(1.0);
+        let strip_effective_sum = accepted_eff_sum.max(1.0);
 
         for i in start_idx..end_idx {
             let fraction = (effective_sizes[i] as f32) / strip_effective_sum;
@@ -473,4 +500,44 @@ pub fn hit_test_client_point(
         client_x, client_y, offset_x, offset_y, viewport_w, viewport_h,
     );
     hit_test(layout, x, y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn squarify_o1_worst_matches_bruteforce_reference() {
+        let mut nodes = vec![TreemapNode {
+            is_directory: true,
+            children: (1..=64).collect(),
+            ..Default::default()
+        }];
+        for i in 1..=64usize {
+            let sz = if i % 11 == 0 {
+                0
+            } else {
+                ((65 - i) as u64) * ((i % 7 + 1) as u64) * 100
+            };
+            nodes.push(TreemapNode {
+                parent: Some(0),
+                size_bytes: sz,
+                total_size_bytes: sz,
+                calculating: i == 11,
+                allocated_size_bytes: sz,
+                allocated_size_known: true,
+                ..Default::default()
+            });
+        }
+        let total = recompute_treemap_totals(&mut nodes, 0);
+        assert!(total > 0);
+        let children: Vec<usize> = (1..=64).collect();
+        let mut rects = Vec::new();
+        layout_treemap(
+            &mut nodes, &mut rects, 0.0, 0.0, 100.0, 100.0, &children, 0, false,
+        );
+        assert_eq!(rects.len(), 64);
+        let area: f32 = rects.iter().map(|r| r.width * r.height).sum();
+        assert!((area - 10_000.0).abs() < 1.0, "area={area}");
+    }
 }

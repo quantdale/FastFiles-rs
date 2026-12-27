@@ -1,6 +1,33 @@
 //! Extension-based file categorization matching `CategoryEngine.h/.cpp`.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
+#[derive(Default)]
+struct FastHasher(u64);
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            let word = u64::from_ne_bytes(chunk);
+            h = (h.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        for &b in rem {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        self.0 = h;
+    }
+}
+
+type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CategoryDefinition {
@@ -20,7 +47,9 @@ pub struct CategoryMatch {
 #[derive(Debug, Clone)]
 pub struct CategoryEngine {
     categories: Vec<CategoryDefinition>,
-    extension_to_category: BTreeMap<String, String>,
+    extension_to_category: FastHashMap<String, usize>,
+    id_to_category: FastHashMap<String, usize>,
+    uncategorized_id: String,
 }
 
 impl Default for CategoryEngine {
@@ -34,7 +63,9 @@ impl CategoryEngine {
     pub fn new() -> Self {
         let mut engine = Self {
             categories: Vec::new(),
-            extension_to_category: BTreeMap::new(),
+            extension_to_category: FastHashMap::default(),
+            id_to_category: FastHashMap::default(),
+            uncategorized_id: ".ff-uncategorized".to_owned(),
         };
         engine.load_defaults();
         engine
@@ -43,6 +74,7 @@ impl CategoryEngine {
     pub fn load_defaults(&mut self) {
         self.categories.clear();
         self.extension_to_category.clear();
+        self.id_to_category.clear();
 
         let defaults: &[(&str, &str, &[&str])] = &[
             (
@@ -117,8 +149,6 @@ impl CategoryEngine {
                 if !lower.starts_with('.') {
                     lower.insert(0, '.');
                 }
-                self.extension_to_category
-                    .insert(lower.clone(), id.to_owned());
                 normalized.push(lower);
             }
             self.categories.push(CategoryDefinition {
@@ -127,11 +157,13 @@ impl CategoryEngine {
                 extensions: normalized,
             });
         }
+        self.rebuild_extension_index();
     }
 
     pub fn load_from_settings(&mut self, categories: &[(String, String)]) -> bool {
         self.categories.clear();
         self.extension_to_category.clear();
+        self.id_to_category.clear();
 
         for (name, exts) in categories {
             let mut def = CategoryDefinition {
@@ -167,12 +199,18 @@ impl CategoryEngine {
 
     fn rebuild_extension_index(&mut self) {
         self.extension_to_category.clear();
-        for cat in &self.categories {
+        self.id_to_category.clear();
+        for (idx, cat) in self.categories.iter().enumerate() {
+            self.id_to_category.entry(cat.id.clone()).or_insert(idx);
             for ext in &cat.extensions {
-                self.extension_to_category
-                    .insert(ext.clone(), cat.id.clone());
+                self.extension_to_category.insert(ext.clone(), idx);
             }
         }
+        let mut uncat = ".ff-uncategorized".to_owned();
+        while self.id_to_category.contains_key(&uncat) {
+            uncat.push('_');
+        }
+        self.uncategorized_id = uncat;
     }
 
     #[must_use]
@@ -188,27 +226,42 @@ impl CategoryEngine {
         &self.categories
     }
 
+    #[inline]
+    fn match_category_index(&self, file_name: &str) -> Option<usize> {
+        let bytes_all = file_name.as_bytes();
+        let dot = bytes_all.iter().rposition(|&b| b == b'.')?;
+        if dot + 1 >= bytes_all.len() {
+            return None;
+        }
+        let raw_ext = &file_name[dot..];
+        let bytes = raw_ext.as_bytes();
+        if bytes.len() <= 32 && bytes.is_ascii() {
+            let mut stack_buf = [0u8; 32];
+            let mut has_upper = false;
+            for (dst, &src) in stack_buf.iter_mut().zip(bytes.iter()) {
+                let lower = src.to_ascii_lowercase();
+                has_upper |= lower != src;
+                *dst = lower;
+            }
+            if !has_upper {
+                return self.extension_to_category.get(raw_ext).copied();
+            }
+            let ext_lower = std::str::from_utf8(&stack_buf[..bytes.len()]).ok()?;
+            return self.extension_to_category.get(ext_lower).copied();
+        }
+        let ext_lower = raw_ext.to_lowercase();
+        self.extension_to_category.get(&ext_lower).copied()
+    }
+
     #[must_use]
     pub fn match_file(&self, file_name: &str) -> CategoryMatch {
-        let Some(dot) = file_name.rfind('.') else {
+        let Some(idx) = self.match_category_index(file_name) else {
             return CategoryMatch::default();
         };
-        if dot + 1 >= file_name.len() {
-            return CategoryMatch::default();
-        }
-        let ext = file_name[dot..].to_lowercase();
-        let Some(cat_id) = self.extension_to_category.get(&ext) else {
-            return CategoryMatch::default();
-        };
-        let cat_name = self
-            .categories
-            .iter()
-            .find(|c| &c.id == cat_id)
-            .map(|c| c.display_name.clone())
-            .unwrap_or_default();
+        let cat = &self.categories[idx];
         CategoryMatch {
-            category_id: cat_id.clone(),
-            category_name: cat_name,
+            category_id: cat.id.clone(),
+            category_name: cat.display_name.clone(),
             matched: true,
         }
     }
@@ -218,20 +271,43 @@ impl CategoryEngine {
         if category_id.is_empty() {
             return true;
         }
-        let m = self.match_file(file_name);
-        let configured = self.categories.iter().any(|c| c.id == category_id);
-        if configured {
-            return m.matched && m.category_id == category_id;
+        if let Some(idx) = self.match_category_index(file_name) {
+            return self.categories[idx].id == category_id;
         }
-        (category_id == "other" || category_id == self.uncategorized_filter_id()) && !m.matched
+        (category_id == "other" || category_id == self.uncategorized_id)
+            && !self.id_to_category.contains_key(category_id)
     }
 
     #[must_use]
     pub fn uncategorized_filter_id(&self) -> String {
-        let mut id = ".ff-uncategorized".to_owned();
-        while self.categories.iter().any(|c| c.id == id) {
-            id.push('_');
-        }
-        id
+        self.uncategorized_id.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_ascii_mixed_case_long_and_uncategorized() {
+        let engine = CategoryEngine::new();
+        assert!(engine.matches("src/main.RS", "development"));
+        assert!(engine.matches("src/main.rs", "development"));
+        assert!(!engine.matches("src/main.rs", "video"));
+        assert!(engine.matches("movie.MP4", "video"));
+        assert!(engine.matches("unknown.xyz", "other"));
+        assert!(engine.matches("unknown.xyz", &engine.uncategorized_filter_id()));
+        assert!(!engine.matches("movie.mp4", "other"));
+        assert!(engine.matches("no_ext", "other"));
+        assert!(engine.matches("trailing_dot.", "other"));
+        assert!(engine.matches(
+            "file.very_long_extension_beyond_thirty_two_bytes_long",
+            "other"
+        ));
+        assert!(engine.matches("any.rs", ""));
+        let m = engine.match_file("PHOTO.PNG");
+        assert!(m.matched);
+        assert_eq!(m.category_id, "image");
+        assert_eq!(m.category_name, "Image");
     }
 }
