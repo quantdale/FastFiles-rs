@@ -201,6 +201,44 @@ pub fn apply_mica_alt_backdrop(hwnd: HWND, dark: bool) -> bool {
         return false;
     }
 
+    // Suppress classic/DWM non-client caption text, icon, and system-menu chrome so only
+    // our Direct2D Fluent 2 custom titlebar and caption buttons render cleanly.
+    if let Some(uxtheme) = uxtheme_module() {
+        #[repr(C)]
+        struct WtaOptions {
+            flags: u32,
+            mask: u32,
+        }
+        const WTA_NONCLIENT: u32 = 1;
+        const WTNCA_NODRAWCAPTION: u32 = 0x0000_0001;
+        const WTNCA_NODRAWICON: u32 = 0x0000_0002;
+        const WTNCA_NOSYSMENU: u32 = 0x0000_0004;
+        const WTNCA_NOMIRRORHELP: u32 = 0x0000_0008;
+        const ALL_MASK: u32 =
+            WTNCA_NODRAWCAPTION | WTNCA_NODRAWICON | WTNCA_NOSYSMENU | WTNCA_NOMIRRORHELP;
+        type SetWindowThemeAttributeFn =
+            unsafe extern "system" fn(HWND, u32, *const c_void, u32) -> HRESULT;
+        let proc_name = c"SetWindowThemeAttribute";
+        // SAFETY: Resolving `SetWindowThemeAttribute` from System32 `uxtheme.dll`.
+        if let Some(proc) = unsafe { GetProcAddress(uxtheme, PCSTR(proc_name.as_ptr().cast())) } {
+            // SAFETY: Signature matches `uxtheme!SetWindowThemeAttribute`.
+            let set_attr: SetWindowThemeAttributeFn = unsafe { std::mem::transmute(proc) };
+            let opts = WtaOptions {
+                flags: ALL_MASK,
+                mask: ALL_MASK,
+            };
+            // SAFETY: `opts` is valid stack storage with exact `size_of::<WtaOptions>()`.
+            unsafe {
+                let _ = set_attr(
+                    hwnd,
+                    WTA_NONCLIENT,
+                    (&raw const opts).cast(),
+                    std::mem::size_of::<WtaOptions>() as u32,
+                );
+            }
+        }
+    }
+
     let margins = MARGINS {
         cxLeftWidth: -1,
         cxRightWidth: -1,

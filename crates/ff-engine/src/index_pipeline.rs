@@ -319,16 +319,41 @@ impl IndexPipeline {
             .store(false, Ordering::Release);
         self.counters.lifecycle_epoch.fetch_add(1, Ordering::AcqRel);
 
-        let mut s = self.state.lock();
-        s.records_since_analyze = 0;
-        s.projection_memory_warning_issued = false;
-        let res = s.store.open(db_path_utf8);
+        // Close any previously open store before opening the new one, then release
+        // `self.state` while `Store::open_with_abort` runs so concurrent searches,
+        // snapshots, and shutdown never block behind a multi-second `PRAGMA quick_check`.
+        {
+            let mut s = self.state.lock();
+            s.store.close(true);
+            s.records_since_analyze = 0;
+            s.projection_memory_warning_issued = false;
+        }
+
+        let counters_for_abort = Arc::clone(&self.counters);
+        let mut new_store = Store::new();
+        let res = new_store.open_with_abort(
+            db_path_utf8,
+            Some(move || {
+                counters_for_abort
+                    .shutdown_requested
+                    .load(Ordering::Acquire)
+            }),
+        );
         if let Some(flag) = out_integrity_failed {
             *flag = res.integrity_failed;
         }
         if !res.opened {
             return false;
         }
+
+        let mut s = self.state.lock();
+        if self.counters.shutdown_requested.load(Ordering::Acquire) {
+            new_store.close(false);
+            return false;
+        }
+        s.store = new_store;
+        s.records_since_analyze = 0;
+        s.projection_memory_warning_issued = false;
         s.projection = Projection::new();
         s.volume_data_epochs.clear();
         s.volume_configuration_epochs.clear();
@@ -634,6 +659,9 @@ impl IndexPipeline {
             }
             let mut rebuilt_ids = Vec::new();
             for meta in volumes {
+                if self.counters.shutdown_requested.load(Ordering::Acquire) {
+                    break;
+                }
                 let PipelineState {
                     ref store,
                     ref mut projection,

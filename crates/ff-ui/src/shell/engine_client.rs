@@ -985,6 +985,7 @@ impl Inner {
 
         self.announced_generation
             .store(mapped_generation, Ordering::Release);
+        self.set_connection_state(EngineConnectionState::Connected, false);
         {
             let (lock, cv) = &self.invalidation_state;
             let _guard = lock.lock();

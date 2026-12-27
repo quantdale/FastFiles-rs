@@ -1057,6 +1057,10 @@ impl FileListView {
         if self.in_rename_transition {
             return;
         }
+        let was_renaming = self.rename_edit != 0 || self.rename_index.is_some();
+        if !was_renaming {
+            return;
+        }
         self.in_rename_transition = true;
         self._rename_subclass = None;
         if self.rename_edit != 0 {
@@ -1074,7 +1078,7 @@ impl FileListView {
         self.rename_action_rx = None;
         if self.parent_hwnd != 0 {
             let p = HWND(self.parent_hwnd as *mut core::ffi::c_void);
-            // SAFETY: Returning focus to parent shell window.
+            // SAFETY: Returning focus to parent shell window only when ending an active rename.
             unsafe {
                 if IsWindow(Some(p)).as_bool() {
                     let _ = SetFocus(Some(p));
@@ -2908,9 +2912,15 @@ impl FileListView {
         theme: &UiTheme,
     ) {
         let headline = if self.loading {
-            "Loading\u{2026}"
+            if self.search_mode {
+                "Searching\u{2026}"
+            } else {
+                "Loading\u{2026}"
+            }
         } else if !self.custom_empty_headline.is_empty() {
             self.custom_empty_headline.as_str()
+        } else if self.search_mode {
+            "No matching items found."
         } else {
             "This folder is empty."
         };

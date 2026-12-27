@@ -327,6 +327,9 @@ fn open_pipeline_with_retries(pipeline: &IndexPipeline, db_path: &Path) -> bool 
     let mut integrity_failed = false;
 
     for attempt in 0..K_SQLITE_OPEN_MAX_ATTEMPTS {
+        if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+            return false;
+        }
         integrity_failed = false;
         if pipeline.open(&db_utf8, Some(&mut integrity_failed)) {
             return true;
@@ -339,7 +342,7 @@ fn open_pipeline_with_retries(pipeline: &IndexPipeline, db_path: &Path) -> bool 
         }
     }
 
-    if integrity_failed {
+    if integrity_failed && !SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
         let _ = std::fs::remove_file(db_path);
         let wal = PathBuf::from(format!("{}.wal", db_path.display()));
         let shm = PathBuf::from(format!("{}.shm", db_path.display()));
@@ -473,20 +476,28 @@ fn main() {
     let db_path = data_dir.join("fastfiles.db");
 
     let pipeline = Arc::new(IndexPipeline::new());
-    if open_pipeline_with_retries(&pipeline, &db_path) {
-        pipeline.rebuild_all(|_| {});
-    } else {
-        // Stay alive in degraded browsing mode rather than aborting UI shell browsing.
-        let _ = append_diagnostic(
-            &DiagnosticEvent {
-                category: DiagnosticCategory::DatabaseError,
-                code: DiagnosticCode::DatabaseOpenFailed,
-                path: db_path.display().to_string(),
-                state: "degraded-browsing-mode".to_owned(),
-                ..Default::default()
-            },
-            DiagnosticFormat::Text,
-        );
+    // For fresh/small databases (< 1 MiB), open + rebuild synchronously (<15ms) so
+    // immediate persisted-DB queries observe warm state deterministically. For larger
+    // persisted databases (tens/hundreds of MiB), start the UI pipe first so the UI
+    // connects in <50ms without waiting on SQLite PRAGMA quick_check / projection warmup.
+    let open_sync = std::fs::metadata(&db_path).map_or(true, |m| m.len() < 1024 * 1024);
+    let mut db_opened = false;
+    if open_sync {
+        db_opened = open_pipeline_with_retries(&pipeline, &db_path);
+        if !db_opened {
+            let _ = append_diagnostic(
+                &DiagnosticEvent {
+                    category: DiagnosticCategory::DatabaseError,
+                    code: DiagnosticCode::DatabaseOpenFailed,
+                    path: db_path.display().to_string(),
+                    state: "degraded-browsing-mode".to_owned(),
+                    ..Default::default()
+                },
+                DiagnosticFormat::Text,
+            );
+        } else {
+            pipeline.rebuild_all(|_| {});
+        }
     }
 
     let session_id = current_session_id();
@@ -577,20 +588,60 @@ fn main() {
 
     ui_server.publish_snapshot();
 
-    // Start background workers & privileged connection.
+    // Start background workers & privileged connection (or defer behind async DB open
+    // for large persisted databases so the UI pipe is immediately responsive).
+    let db_init_handle = if open_sync {
+        volume_manager.start(install_dir);
+        if db_opened {
+            background_crawler.start();
+        }
+        None
+    } else {
+        let pipe_init = Arc::clone(&pipeline);
+        let srv_init = Arc::clone(&ui_server);
+        let vm_init = Arc::clone(&volume_manager);
+        let crawler_init = Arc::clone(&background_crawler);
+        let db_path_init = db_path.clone();
+        let install_dir_init = install_dir.clone();
+        thread::Builder::new()
+            .name("ff-db-init".to_owned())
+            .spawn(move || {
+                let opened = open_pipeline_with_retries(&pipe_init, &db_path_init);
+                if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+                    return;
+                }
+                if !opened {
+                    let _ = append_diagnostic(
+                        &DiagnosticEvent {
+                            category: DiagnosticCategory::DatabaseError,
+                            code: DiagnosticCode::DatabaseOpenFailed,
+                            path: db_path_init.display().to_string(),
+                            state: "degraded-browsing-mode".to_owned(),
+                            ..Default::default()
+                        },
+                        DiagnosticFormat::Text,
+                    );
+                } else {
+                    pipe_init.rebuild_all(|_| {});
+                    if !SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+                        srv_init.publish_snapshot();
+                    }
+                }
+                if !SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+                    vm_init.start(install_dir_init);
+                    if opened {
+                        crawler_init.start();
+                    }
+                }
+            })
+            .ok()
+    };
+
     {
-        let vm = Arc::clone(&volume_manager);
-        let im_drop = Arc::clone(&idle_manager);
-        let _ = im_drop;
         let conn = Arc::clone(&connection);
         let pipe_maint = Arc::clone(&pipeline);
-        let srv_status = Arc::clone(&ui_server);
-
-        volume_manager.start(install_dir);
-        background_crawler.start();
-
-        let vm_for_idle = vm;
-        let srv_for_idle = Arc::clone(&srv_status);
+        let vm_for_idle = Arc::clone(&volume_manager);
+        let srv_for_idle = Arc::clone(&ui_server);
         idle_manager.start(
             Duration::from_secs(10 * 60),
             move || {
@@ -725,6 +776,9 @@ fn main() {
     }
 
     pipeline.begin_shutdown();
+    if let Some(h) = db_init_handle {
+        let _ = h.join();
+    }
     idle_manager.stop();
     background_crawler.stop();
     ui_server.stop();

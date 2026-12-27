@@ -10,7 +10,7 @@ use std::sync::Arc;
 use ff_protocol::windows_path::windows_path_equal;
 use ff_ui_core::seams::treemap_semantics::treemap_format_size;
 use ff_ui_core::storage::{CushionTreemap, StorageTree};
-use ff_ui_core::ui_theme::{ColorF, RectF, UiTheme};
+use ff_ui_core::ui_theme::{RectF, UiTheme};
 use ff_ui_win32::d2d_renderer::{D2DRenderer, TextStyle};
 use ff_ui_win32::drive_info::{
     DriveMetadata, find_drive_metadata_for_path, query_all_drive_metadata,
@@ -1101,57 +1101,130 @@ impl StorageAnalysisView {
         let Some(caption_fmt) = renderer.get_text_format(TextStyle::Caption).cloned() else {
             return;
         };
-        let draw_btn =
-            |renderer: &mut D2DRenderer, r: RectF, label: &str, active: bool, primary: bool| {
-                let sr = Self::shift_y(r, scroll_y);
-                let fill = if primary {
-                    theme.accent
-                } else if active {
-                    theme.selection_soft
-                } else {
-                    theme.surface_elevated
-                };
-                if let Some(fb) = renderer
-                    .solid_brush(to_d2d_color(fill))
-                    .and_then(|b| b.cast::<ID2D1Brush>().ok())
-                {
-                    fill_rounded_rect(ctx, to_d2d_rect(sr), &fb, 4.0);
-                }
-                if !primary
-                    && let Some(sb) = renderer
-                        .solid_brush(to_d2d_color(if active {
-                            theme.accent
-                        } else {
-                            theme.border
-                        }))
-                        .and_then(|b| b.cast::<ID2D1Brush>().ok())
-                {
-                    draw_rounded_rect(ctx, to_d2d_rect(sr), &sb, 4.0, 1.0);
-                }
-                let tc = if primary {
-                    ColorF::new(0.0, 0.0, 0.0, 1.0)
-                } else if active {
-                    theme.accent
-                } else {
-                    theme.text
-                };
-                if let Some(tb) = renderer
-                    .solid_brush(to_d2d_color(tc))
-                    .and_then(|b| b.cast::<ID2D1Brush>().ok())
-                {
-                    draw_text_centered(ctx, &caption_fmt, label, to_d2d_rect(sr), &tb);
-                }
+        let body_semi_fmt = renderer
+            .get_text_format(TextStyle::BodySemibold)
+            .cloned()
+            .unwrap_or_else(|| caption_fmt.clone());
+        let icon10_fmt = renderer.get_text_format(TextStyle::Icon10).cloned();
+
+        // Scope picker dropdown button (leading-padded label + right chevron).
+        {
+            let sr = Self::shift_y(self.scope_picker_rect, scroll_y);
+            let hov = self.hovered.kind == HitKind::ScopePicker;
+            let pres = self.pressed.kind == HitKind::ScopePicker;
+            let fill = if pres {
+                theme.press_overlay
+            } else if hov {
+                theme.control_hover
+            } else {
+                theme.control_fill
             };
+            if let Some(fb) = renderer
+                .solid_brush(to_d2d_color(fill))
+                .and_then(|b| b.cast::<ID2D1Brush>().ok())
+            {
+                fill_rounded_rect(ctx, to_d2d_rect(sr), &fb, 6.0);
+            }
+            if let Some(sb) = renderer
+                .solid_brush(to_d2d_color(if hov {
+                    theme.border
+                } else {
+                    theme.control_stroke
+                }))
+                .and_then(|b| b.cast::<ID2D1Brush>().ok())
+            {
+                draw_rounded_rect(ctx, to_d2d_rect(sr), &sb, 6.0, 1.0);
+            }
+            if let Some(tb) = renderer
+                .solid_brush(to_d2d_color(theme.text))
+                .and_then(|b| b.cast::<ID2D1Brush>().ok())
+            {
+                draw_text_at(
+                    ctx,
+                    &caption_fmt,
+                    &self.display_scope_label(),
+                    sr.left + 12.0,
+                    sr.top,
+                    sr.bottom,
+                    &tb,
+                );
+            }
+            if let Some(ref ic_fmt) = icon10_fmt
+                && let Some(tb) = renderer
+                    .solid_brush(to_d2d_color(theme.text_secondary))
+                    .and_then(|b| b.cast::<ID2D1Brush>().ok())
+            {
+                let chev_r = RectF::new(sr.right - 24.0, sr.top, sr.right - 6.0, sr.bottom);
+                draw_text_centered(ctx, ic_fmt, "\u{E70D}", to_d2d_rect(chev_r), &tb);
+            }
+        }
+
+        let draw_btn = |renderer: &mut D2DRenderer,
+                        kind: HitKind,
+                        r: RectF,
+                        label: &str,
+                        active: bool,
+                        primary: bool| {
+            let sr = Self::shift_y(r, scroll_y);
+            let hov = self.hovered.kind == kind;
+            let pres = self.pressed.kind == kind;
+            let fill = if primary {
+                if hov || pres {
+                    theme.accent_hover
+                } else {
+                    theme.accent
+                }
+            } else if active {
+                theme.selection_soft
+            } else if pres {
+                theme.press_overlay
+            } else if hov {
+                theme.control_hover
+            } else {
+                theme.control_fill
+            };
+            if let Some(fb) = renderer
+                .solid_brush(to_d2d_color(fill))
+                .and_then(|b| b.cast::<ID2D1Brush>().ok())
+            {
+                fill_rounded_rect(ctx, to_d2d_rect(sr), &fb, 6.0);
+            }
+            if !primary
+                && let Some(sb) = renderer
+                    .solid_brush(to_d2d_color(if active {
+                        theme.accent
+                    } else if hov {
+                        theme.border
+                    } else {
+                        theme.control_stroke
+                    }))
+                    .and_then(|b| b.cast::<ID2D1Brush>().ok())
+            {
+                draw_rounded_rect(ctx, to_d2d_rect(sr), &sb, 6.0, 1.0);
+            }
+            let tc = if primary {
+                theme.text_on_accent
+            } else if active {
+                theme.accent
+            } else {
+                theme.text
+            };
+            if let Some(tb) = renderer
+                .solid_brush(to_d2d_color(tc))
+                .and_then(|b| b.cast::<ID2D1Brush>().ok())
+            {
+                let fmt = if primary {
+                    &body_semi_fmt
+                } else {
+                    &caption_fmt
+                };
+                draw_text_centered(ctx, fmt, label, to_d2d_rect(sr), &tb);
+            }
+        };
 
         draw_btn(
             renderer,
-            self.scope_picker_rect,
-            &self.display_scope_label(),
-            false,
-            false,
-        );
-        draw_btn(
-            renderer,
+            HitKind::MetricLogical,
             self.metric_logical_rect,
             "Size",
             !self.use_allocated,
@@ -1159,6 +1232,7 @@ impl StorageAnalysisView {
         );
         draw_btn(
             renderer,
+            HitKind::MetricAllocated,
             self.metric_allocated_rect,
             "On Disk",
             self.use_allocated,
@@ -1166,6 +1240,7 @@ impl StorageAnalysisView {
         );
         draw_btn(
             renderer,
+            HitKind::ScanOrCancel,
             self.scan_button_rect,
             if self.scanning { "Cancel" } else { "Scan" },
             self.scanning,
@@ -1173,6 +1248,7 @@ impl StorageAnalysisView {
         );
         draw_btn(
             renderer,
+            HitKind::OpenDiskMap,
             self.open_disk_map_rect,
             "Open in Disk Map",
             false,
@@ -1297,16 +1373,37 @@ impl StorageAnalysisView {
                 );
             }
 
-            for (btn_r, lbl) in [
-                (card.analyze_rect, "Analyze"),
-                (card.disk_map_rect, "Disk Map"),
+            for (kind, btn_r, lbl) in [
+                (HitKind::DriveCardAnalyze, card.analyze_rect, "Analyze"),
+                (HitKind::DriveCardDiskMap, card.disk_map_rect, "Disk Map"),
             ] {
                 let sr = Self::shift_y(btn_r, scroll_y);
+                let is_hov =
+                    self.hovered.kind == kind && self.hovered.index == card.drive_index as i32;
+                let is_pres =
+                    self.pressed.kind == kind && self.pressed.index == card.drive_index as i32;
+                let fill = if is_pres {
+                    theme.press_overlay
+                } else if is_hov {
+                    theme.control_hover
+                } else {
+                    theme.control_fill
+                };
                 if let Some(bg) = renderer
-                    .solid_brush(to_d2d_color(theme.surface_subtle))
+                    .solid_brush(to_d2d_color(fill))
                     .and_then(|b| b.cast::<ID2D1Brush>().ok())
                 {
-                    fill_rounded_rect(ctx, to_d2d_rect(sr), &bg, 4.0);
+                    fill_rounded_rect(ctx, to_d2d_rect(sr), &bg, 5.0);
+                }
+                if let Some(sb) = renderer
+                    .solid_brush(to_d2d_color(if is_hov {
+                        theme.border
+                    } else {
+                        theme.control_stroke
+                    }))
+                    .and_then(|b| b.cast::<ID2D1Brush>().ok())
+                {
+                    draw_rounded_rect(ctx, to_d2d_rect(sr), &sb, 5.0, 1.0);
                 }
                 if let Some(tb) = renderer
                     .solid_brush(to_d2d_color(theme.text))

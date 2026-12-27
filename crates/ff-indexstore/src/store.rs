@@ -331,13 +331,20 @@ impl Store {
     }
 
     pub fn open(&mut self, db_path_utf8: &str) -> OpenResult {
+        self.open_with_abort(db_path_utf8, None::<fn() -> bool>)
+    }
+
+    pub fn open_with_abort<F>(&mut self, db_path_utf8: &str, should_abort: Option<F>) -> OpenResult
+    where
+        F: Fn() -> bool + Send + 'static,
+    {
         self.close(true);
         let mut result = OpenResult::default();
         let open_start = Instant::now();
 
         let conn_start = Instant::now();
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE;
-        let conn = match Connection::open_with_flags(db_path_utf8, flags) {
+        let mut conn = match Connection::open_with_flags(db_path_utf8, flags) {
             Ok(c) => c,
             Err(_) => {
                 result.timings.connection_open_ms = elapsed_ms(conn_start);
@@ -347,6 +354,9 @@ impl Store {
         };
         result.timings.connection_open_ms = elapsed_ms(conn_start);
         let _ = conn.busy_timeout(Duration::from_millis(250));
+        if let Some(abort_cb) = should_abort {
+            let _ = conn.progress_handler(K_MAINTENANCE_PROGRESS_OPS_PER_CHECK, Some(abort_cb));
+        }
         self.conn = Some(conn);
 
         let integrity_start = Instant::now();
@@ -625,6 +635,9 @@ impl Store {
             }
         }
 
+        if let Some(conn) = self.conn.as_mut() {
+            let _ = conn.progress_handler(0, None::<fn() -> bool>);
+        }
         self.cached_page_size = 0;
         self.open_complete = true;
         result.opened = true;

@@ -13,8 +13,9 @@
 use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use ff_protocol::settings::{
     BrowseViewMode, DensityPreference, Settings, ThemePreference, load_legacy_shortcut_settings,
@@ -66,7 +67,9 @@ use windows::Win32::Graphics::Gdi::{
     BLACK_BRUSH, BeginPaint, COLOR_WINDOW, ClientToScreen, EndPaint, FillRect, GetStockObject,
     HBRUSH, HDC, InvalidateRect, PAINTSTRUCT, ScreenToClient,
 };
-use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN};
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT,
+};
 use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{
@@ -156,6 +159,7 @@ const K_WM_APP_ENGINE_SNAPSHOT_CHANGED: u32 = WM_APP + 50;
 const K_WM_APP_ENGINE_STATUS_CHANGED: u32 = WM_APP + 51;
 const K_WM_APP_ENGINE_SEARCH_READY: u32 = WM_APP + 52;
 const K_WM_APP_ENGINE_FOLDER_AGGREGATE: u32 = WM_APP + 53;
+const K_WM_APP_LOCAL_SEARCH_READY: u32 = WM_APP + 54;
 const K_WM_APP_PREVIEW_READY: u32 = WM_APP + 60;
 const K_WM_APP_UIA_MUTATION: u32 = WM_APP + 75;
 const K_WM_APP_SHELL_ACTION: u32 = WM_APP + 76;
@@ -177,6 +181,15 @@ static ACTIVE_WINDOW_COUNT: AtomicUsize = AtomicUsize::new(0);
 thread_local! {
     static LIVE_SHELL_HWNDS: RefCell<HashSet<isize>> = RefCell::new(HashSet::new());
     static UNADOPTED_SHELL_PTRS: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
+}
+
+struct LocalSearchResultMsg {
+    pane_idx: usize,
+    generation: u64,
+    items: Vec<ExplorerFileItem>,
+    truncated: bool,
+    elapsed_ms: f64,
+    final_batch: bool,
 }
 
 struct DropQueryPayload {
@@ -376,6 +389,7 @@ pub struct WindowShell {
     engine: Arc<EngineClient>,
     engine_state: EngineConnectionState,
     engine_has_coverage: bool,
+    local_search_gen: Arc<AtomicU64>,
     icon_cache: Option<IconCache>,
     thumbnail_cache: Option<ThumbnailCache>,
     drives: Vec<DriveMetadata>,
@@ -514,6 +528,7 @@ impl WindowShell {
             engine: Arc::new(EngineClient::new()),
             engine_state: EngineConnectionState::Starting,
             engine_has_coverage: false,
+            local_search_gen: Arc::new(AtomicU64::new(0)),
             icon_cache: None,
             thumbnail_cache: None,
             drives: query_all_drive_metadata(),
@@ -689,12 +704,11 @@ impl WindowShell {
         ACTIVE_WINDOW_COUNT.fetch_add(1, Ordering::Relaxed);
 
         let dpi_scale = dpi_scale_for_window(hwnd);
-        let _ = self.renderer.initialize(hwnd);
-        self.renderer.apply_dpi();
-
         apply_immersive_dark_title_bar(hwnd, self.dark_theme);
         let mica_ok = apply_mica_alt_backdrop(hwnd, self.dark_theme);
+        let _ = self.renderer.initialize(hwnd);
         self.renderer.set_mica_active(mica_ok);
+        self.renderer.apply_dpi();
         enable_native_dark_popup_menus(self.dark_theme);
         set_conflict_dialog_dark_theme(self.dark_theme);
         set_quick_actions_dark_theme(self.dark_theme);
@@ -1450,16 +1464,19 @@ impl WindowShell {
     fn execute_action(&mut self, action: ShellAction) {
         match action {
             ShellAction::Back => {
+                self.clear_active_search();
                 if self.workspace.go_back() {
                     self.sync_ui_to_active_context(true);
                 }
             }
             ShellAction::Forward => {
+                self.clear_active_search();
                 if self.workspace.go_forward() {
                     self.sync_ui_to_active_context(true);
                 }
             }
             ShellAction::Up => {
+                self.clear_active_search();
                 let loc = location_of(self.workspace.active_context());
                 let vk = location_to_view_kind(&loc);
                 if vk == ExplorerViewKind::Folder {
@@ -1482,6 +1499,7 @@ impl WindowShell {
             ShellAction::NavigatePath(raw) => self.navigate_to_input(&raw),
             ShellAction::ShowBreadcrumbMenu(path, pt) => self.show_breadcrumb_popup(&path, pt),
             ShellAction::SelectTab(idx) => {
+                self.clear_active_search();
                 if self.workspace.switch_tab(idx) {
                     self.sync_ui_to_active_context(true);
                 }
@@ -1491,11 +1509,13 @@ impl WindowShell {
                     self.close_window();
                     return;
                 }
+                self.clear_active_search();
                 if self.workspace.close_tab(idx) {
                     self.sync_ui_to_active_context(true);
                 }
             }
             ShellAction::NewTab(opt_path) => {
+                self.clear_active_search();
                 match opt_path {
                     Some(p) if !p.eq_ignore_ascii_case("home") => self.workspace.open_path_tab(p),
                     _ => self.workspace.open_home_tab(),
@@ -1604,6 +1624,7 @@ impl WindowShell {
             ShellAction::CloseWindow => self.close_window(),
             ShellAction::OpenItem(item) => {
                 if item.is_directory {
+                    self.clear_active_search();
                     self.workspace.navigate_path(&item.full_path);
                     self.sync_ui_to_active_context(true);
                 } else {
@@ -1612,6 +1633,7 @@ impl WindowShell {
             }
             ShellAction::OpenPath(path, is_dir) => {
                 if is_dir || is_directory_on_disk(&path) {
+                    self.clear_active_search();
                     self.workspace.navigate_path(&path);
                     self.sync_ui_to_active_context(true);
                 } else {
@@ -1791,7 +1813,30 @@ impl WindowShell {
         }
     }
 
+    fn clear_active_search(&mut self) {
+        let pane_idx = self.workspace.active_pane_index().min(1);
+        let was_active = self.panes[pane_idx].search_state.active
+            || !self.panes[pane_idx].search_state.query.is_empty();
+        if !was_active {
+            return;
+        }
+        self.local_search_gen.fetch_add(1, Ordering::AcqRel);
+        self.panes[pane_idx].search_state.active = false;
+        self.panes[pane_idx].search_state.searching = false;
+        self.panes[pane_idx].search_state.scope_everywhere = false;
+        self.panes[pane_idx].search_state.result_count = 0;
+        self.panes[pane_idx].search_state.truncated = false;
+        self.panes[pane_idx].search_state.query.clear();
+        self.panes[pane_idx]
+            .file_list
+            .set_search_mode(false, "", false);
+        self.panes[pane_idx].file_list.set_loading(false);
+        self.chrome.set_search_text("", false);
+        self.recompute_layout();
+    }
+
     fn navigate_to_input(&mut self, raw: &str) {
+        self.clear_active_search();
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("home") {
             self.workspace.navigate(NavigationLocation::home());
@@ -1823,6 +1868,7 @@ impl WindowShell {
     }
 
     fn open_disk_map(&mut self, scope: &str, ext_id: u16) {
+        self.clear_active_search();
         let target = if scope.is_empty() {
             default_system_drive_root()
         } else {
@@ -1839,6 +1885,7 @@ impl WindowShell {
     }
 
     fn open_storage_analysis(&mut self, scope: &str) {
+        self.clear_active_search();
         let target = if scope.is_empty() {
             default_system_drive_root()
         } else {
@@ -1960,6 +2007,16 @@ impl WindowShell {
         self.request_repaint();
     }
 
+    fn effective_active_view_kind(&self) -> ExplorerViewKind {
+        let pane_idx = self.workspace.active_pane_index().min(1);
+        if self.panes[pane_idx].search_state.active {
+            ExplorerViewKind::Search
+        } else {
+            let loc = location_of(self.workspace.active_context());
+            location_to_view_kind(&loc)
+        }
+    }
+
     fn refresh_pane_from_snapshot(&mut self, pane_idx: usize, path: &str) {
         let norm = normalize_folder_path(path);
         if norm.is_empty() || self.panes[pane_idx].search_state.active {
@@ -1969,7 +2026,7 @@ impl WindowShell {
         if let Some(snap) = self.engine.read_snapshot_cached()
             && let Some(dir) = snap.find_directory(&norm)
         {
-            self.apply_snapshot_directory(pane_idx, &norm, dir, false, show_hidden);
+            self.apply_snapshot_directory(pane_idx, &norm, dir, true, show_hidden);
         }
     }
 
@@ -2072,8 +2129,13 @@ impl WindowShell {
         let pane_idx = self.workspace.active_pane_index().min(1);
         let trimmed = query.trim().to_owned();
         if trimmed.is_empty() {
+            self.local_search_gen.fetch_add(1, Ordering::AcqRel);
             self.panes[pane_idx].search_state.active = false;
+            self.panes[pane_idx].search_state.searching = false;
+            self.panes[pane_idx].search_state.result_count = 0;
+            self.panes[pane_idx].search_state.truncated = false;
             self.panes[pane_idx].search_state.query.clear();
+            self.panes[pane_idx].file_list.set_loading(false);
             let loc = location_of(self.workspace.active_context());
             if location_to_view_kind(&loc) == ExplorerViewKind::Folder && !loc.path().is_empty() {
                 self.load_directory_into_pane(pane_idx, loc.path());
@@ -2086,11 +2148,18 @@ impl WindowShell {
         }
 
         // Character-1 instant live search
-        self.panes[pane_idx].search_state.active = true;
-        self.panes[pane_idx].search_state.query = trimmed.clone();
-        let everywhere = self.panes[pane_idx].search_state.scope_everywhere;
         let loc = location_of(self.workspace.active_context());
-        let scope_path = if everywhere || location_to_view_kind(&loc) != ExplorerViewKind::Folder {
+        let in_folder =
+            location_to_view_kind(&loc) == ExplorerViewKind::Folder && !loc.path().is_empty();
+        if !in_folder {
+            self.panes[pane_idx].search_state.scope_everywhere = true;
+        }
+        let everywhere = self.panes[pane_idx].search_state.scope_everywhere;
+        self.panes[pane_idx].search_state.active = true;
+        self.panes[pane_idx].search_state.searching = true;
+        self.panes[pane_idx].search_state.query = trimmed.clone();
+
+        let scope_path = if everywhere || !in_folder {
             String::new()
         } else {
             loc.path().to_owned()
@@ -2098,6 +2167,7 @@ impl WindowShell {
         self.panes[pane_idx]
             .file_list
             .set_search_mode(true, &trimmed, everywhere);
+        self.panes[pane_idx].file_list.set_loading(true);
 
         let mut effective_query = trimmed.clone();
         let ss = &self.panes[pane_idx].search_state;
@@ -2108,8 +2178,70 @@ impl WindowShell {
             }
         }
 
+        // Cancel any prior local recursive fallback search.
+        self.local_search_gen.fetch_add(1, Ordering::AcqRel);
+
+        // 0ms instant in-memory filter of the current folder (character-1 responsiveness).
+        if in_folder && !everywhere {
+            let norm = normalize_folder_path(loc.path());
+            let dir_opt = self
+                .engine
+                .read_snapshot_cached()
+                .and_then(|snap| snap.find_directory(&norm).cloned())
+                .or_else(|| EngineClient::enum_directory_local_fallback(&norm));
+            if let Some(dir) = dir_opt {
+                let parsed = ff_search::query::parse_query(
+                    &effective_query,
+                    ff_search::query::FilterRegistry::with_defaults(),
+                );
+                let show_hidden = self.settings.show_hidden_files;
+                let q_lower = trimmed.to_lowercase();
+                let mut instant = Vec::new();
+                for entry in &dir.entries {
+                    if !show_hidden && (entry.attributes & FILE_ATTRIBUTE_HIDDEN.0) != 0 {
+                        continue;
+                    }
+                    let mut item = snapshot_entry_to_explorer_item(&norm, entry, true);
+                    let cand = ff_search::query::Candidate {
+                        name: item.name.clone(),
+                        folder: norm.clone(),
+                        size_bytes: item.size_bytes,
+                        modified_time: item.modified_time,
+                        created_time: item.created_time,
+                        is_directory: item.is_directory,
+                        allocated_size_bytes: item.allocated_size_bytes,
+                        allocated_size_known: item.allocated_size_known,
+                        ..Default::default()
+                    };
+                    if parsed.matches(&cand) {
+                        let name_lower = item.name.to_lowercase();
+                        item.match_tier = if name_lower == q_lower {
+                            SearchMatchTier::Exact
+                        } else if name_lower.starts_with(&q_lower) {
+                            SearchMatchTier::Prefix
+                        } else {
+                            SearchMatchTier::Substring
+                        };
+                        instant.push(item);
+                    }
+                }
+                let sort_field = self.panes[pane_idx].file_list.sort_field();
+                let sort_asc = self.panes[pane_idx].file_list.sort_ascending();
+                FileListView::sort_items(&mut instant, sort_field, sort_asc);
+                self.panes[pane_idx].search_state.result_count = instant.len();
+                self.panes[pane_idx].file_list.set_items(instant, false);
+            } else {
+                self.panes[pane_idx].search_state.result_count = 0;
+                self.panes[pane_idx].file_list.set_items(Vec::new(), false);
+            }
+        } else {
+            self.panes[pane_idx].search_state.result_count = 0;
+            self.panes[pane_idx].file_list.set_items(Vec::new(), false);
+        }
+
         let hwnd_val = self.hwnd.0 as usize;
-        let scope_code = if everywhere { 1u8 } else { 0u8 };
+        // Wire scope enum: 0=CurrentDirectory, 1=CurrentSubtree, 2=CurrentVolume, 3=AllIndexedLocations.
+        let scope_code = if everywhere || !in_folder { 3u8 } else { 1u8 };
         let req_id = self.engine.request_indexed_search(
             &effective_query,
             scope_code,
@@ -2137,8 +2269,228 @@ impl WindowShell {
             }),
         );
         self.panes[pane_idx].last_search_request_id = req_id;
+        if req_id == 0 {
+            self.spawn_local_fallback_search(pane_idx, effective_query, scope_path, everywhere);
+        }
         self.recompute_layout();
         self.request_repaint();
+    }
+
+    fn spawn_local_fallback_search(
+        &mut self,
+        pane_idx: usize,
+        effective_query: String,
+        scope_path: String,
+        everywhere: bool,
+    ) {
+        let search_gen = self.local_search_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let gen_counter = Arc::clone(&self.local_search_gen);
+        let hwnd_val = self.hwnd.0 as usize;
+        let show_hidden = self.settings.show_hidden_files;
+        let snapshot = self.engine.read_snapshot_cached();
+        let query_lower = self.panes[pane_idx].search_state.query.to_lowercase();
+        let drive_roots: Vec<String> = self.drives.iter().map(|d| d.root_path.clone()).collect();
+
+        let _ = std::thread::Builder::new()
+            .name("ff-local-search".to_owned())
+            .spawn(move || {
+                const K_MAX_VISITED: usize = 25_000;
+                const K_MAX_MATCHES: usize = 400;
+                const K_TIME_BUDGET: Duration = Duration::from_millis(1400);
+
+                let start = Instant::now();
+                let mut last_post = start;
+                let mut posted_count = 0usize;
+                let post_batch =
+                    |items: Vec<ExplorerFileItem>, truncated: bool, final_batch: bool| {
+                        let msg = Box::into_raw(Box::new(LocalSearchResultMsg {
+                            pane_idx,
+                            generation: search_gen,
+                            items,
+                            truncated,
+                            elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                            final_batch,
+                        }));
+                        // SAFETY: Posting heap-owned `LocalSearchResultMsg` to live UI window.
+                        if unsafe {
+                            PostMessageW(
+                                Some(HWND(hwnd_val as *mut c_void)),
+                                K_WM_APP_LOCAL_SEARCH_READY,
+                                WPARAM(0),
+                                LPARAM(msg as isize),
+                            )
+                            .is_err()
+                        } {
+                            // SAFETY: Reclaiming payload on failed `PostMessageW`.
+                            unsafe {
+                                drop(Box::from_raw(msg));
+                            }
+                        }
+                    };
+                let parsed = ff_search::query::parse_query(
+                    &effective_query,
+                    ff_search::query::FilterRegistry::with_defaults(),
+                );
+                let mut matches: Vec<ExplorerFileItem> = Vec::new();
+                let mut seen_paths: HashSet<String> = HashSet::new();
+                let mut truncated = false;
+
+                let try_match_entry =
+                    |dir_path: &str,
+                     entry: &ff_protocol::snapshot_format::SnapshotDirectoryEntry,
+                     matches: &mut Vec<ExplorerFileItem>,
+                     seen: &mut HashSet<String>| {
+                        if !show_hidden && (entry.attributes & FILE_ATTRIBUTE_HIDDEN.0) != 0 {
+                            return;
+                        }
+                        let mut item = snapshot_entry_to_explorer_item(dir_path, entry, true);
+                        let cand = ff_search::query::Candidate {
+                            name: item.name.clone(),
+                            folder: dir_path.to_owned(),
+                            size_bytes: item.size_bytes,
+                            modified_time: item.modified_time,
+                            created_time: item.created_time,
+                            is_directory: item.is_directory,
+                            allocated_size_bytes: item.allocated_size_bytes,
+                            allocated_size_known: item.allocated_size_known,
+                            ..Default::default()
+                        };
+                        if parsed.matches(&cand) && seen.insert(item.full_path.to_lowercase()) {
+                            let name_lower = item.name.to_lowercase();
+                            item.match_tier = if name_lower == query_lower {
+                                SearchMatchTier::Exact
+                            } else if name_lower.starts_with(&query_lower) {
+                                SearchMatchTier::Prefix
+                            } else {
+                                SearchMatchTier::Substring
+                            };
+                            matches.push(item);
+                        }
+                    };
+
+                // 1) Fast pass over already-cached snapshot directories when searching Everywhere.
+                if (everywhere || scope_path.is_empty())
+                    && let Some(snap) = snapshot.as_ref()
+                {
+                    for (dir_u16, dir) in &snap.directories {
+                        if gen_counter.load(Ordering::Acquire) != search_gen {
+                            return;
+                        }
+                        let dir_str = ff_ui_win32::util::from_wide(dir_u16);
+                        for entry in &dir.entries {
+                            try_match_entry(&dir_str, entry, &mut matches, &mut seen_paths);
+                            if matches.len() >= K_MAX_MATCHES {
+                                truncated = true;
+                                break;
+                            }
+                        }
+                        if truncated {
+                            break;
+                        }
+                    }
+                }
+
+                // 2) Bounded BFS filesystem walk (metadata-only, reparse-safe, no cloud hydration).
+                let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+                let max_depth = if everywhere || scope_path.is_empty() {
+                    4usize
+                } else {
+                    8usize
+                };
+                if !everywhere && !scope_path.is_empty() {
+                    queue.push_back((normalize_folder_path(&scope_path), 0));
+                } else {
+                    if let Ok(profile) = std::env::var("USERPROFILE") {
+                        for sub in [
+                            "Desktop",
+                            "Downloads",
+                            "Documents",
+                            "Pictures",
+                            "Videos",
+                            "Music",
+                        ] {
+                            let p = join_path(&profile, sub);
+                            if is_directory_on_disk(&p) {
+                                queue.push_back((normalize_folder_path(&p), 0));
+                            }
+                        }
+                    }
+                    for root in drive_roots {
+                        if !root.is_empty() {
+                            queue.push_back((normalize_folder_path(&root), 1));
+                        }
+                    }
+                }
+
+                let mut visited_dirs: HashSet<String> = HashSet::new();
+                let mut visited_entries = 0usize;
+                while let Some((dir_path, depth)) = queue.pop_front() {
+                    if gen_counter.load(Ordering::Acquire) != search_gen {
+                        return;
+                    }
+                    if matches.len() >= K_MAX_MATCHES
+                        || visited_entries >= K_MAX_VISITED
+                        || start.elapsed() >= K_TIME_BUDGET
+                    {
+                        truncated = true;
+                        break;
+                    }
+                    if !visited_dirs.insert(dir_path.to_lowercase()) {
+                        continue;
+                    }
+                    let Some(dir) = EngineClient::enum_directory_local_fallback(&dir_path) else {
+                        continue;
+                    };
+                    for entry in &dir.entries {
+                        visited_entries += 1;
+                        try_match_entry(&dir_path, entry, &mut matches, &mut seen_paths);
+                        if matches.len() >= K_MAX_MATCHES {
+                            truncated = true;
+                            break;
+                        }
+                        if depth < max_depth
+                            && (entry.attributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0
+                            && (entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0
+                        {
+                            let child_name = ff_ui_win32::util::from_wide(&entry.name);
+                            if !child_name.is_empty()
+                                && !child_name.eq_ignore_ascii_case("$Recycle.Bin")
+                                && !child_name.eq_ignore_ascii_case("System Volume Information")
+                                && !child_name.eq_ignore_ascii_case("Windows")
+                                && !child_name.eq_ignore_ascii_case("node_modules")
+                                && !child_name.eq_ignore_ascii_case(".git")
+                            {
+                                let child_path = join_path(&dir_path, &child_name);
+                                queue.push_back((child_path, depth + 1));
+                            }
+                        }
+                        if visited_entries >= K_MAX_VISITED {
+                            truncated = true;
+                            break;
+                        }
+                    }
+                    if matches.len() > posted_count
+                        && (matches.len() >= 25
+                            || last_post.elapsed() >= Duration::from_millis(120))
+                    {
+                        posted_count = matches.len();
+                        last_post = Instant::now();
+                        post_batch(matches.clone(), false, false);
+                    }
+                }
+
+                if gen_counter.load(Ordering::Acquire) != search_gen {
+                    return;
+                }
+
+                matches.sort_by(|a, b| {
+                    (a.match_tier as u8)
+                        .cmp(&(b.match_tier as u8))
+                        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                });
+
+                post_batch(matches, truncated, true);
+            });
     }
 
     fn on_search_submit(&mut self) {
@@ -3105,8 +3457,7 @@ impl WindowShell {
 
     fn build_status_info(&self) -> ExplorerStatusInfo {
         let pane_idx = self.workspace.active_pane_index().min(1);
-        let loc = location_of(self.workspace.active_context());
-        let vk = location_to_view_kind(&loc);
+        let vk = self.effective_active_view_kind();
         let item_count = match vk {
             ExplorerViewKind::Home => self.home_view.total_item_count(),
             ExplorerViewKind::ThisPc => self.this_pc_view.drives().len(),
@@ -3125,8 +3476,14 @@ impl WindowShell {
             }
             _ => (0, 0, false),
         };
-        let presentation =
+        let _presentation =
             get_engine_status_presentation(self.engine_state, self.engine_has_coverage);
+        let badge_label = match (self.engine_state, self.engine_has_coverage) {
+            (EngineConnectionState::Connected, true) => "Live index",
+            (EngineConnectionState::Connected, false) => "Folder watch",
+            (EngineConnectionState::Starting, _) => "Connecting...",
+            _ => "Local mode",
+        };
         ExplorerStatusInfo {
             item_count,
             selected_count,
@@ -3135,7 +3492,7 @@ impl WindowShell {
             engine_connected: self.engine_state == EngineConnectionState::Connected,
             privileged_live_index: self.engine_has_coverage,
             background_index_ready: self.engine_has_coverage,
-            index_badge_text: presentation.compact_text.to_owned(),
+            index_badge_text: badge_label.to_owned(),
             transient_notice: if self.transient_status.is_empty() {
                 if selected_count > 0 {
                     format!(
@@ -3246,7 +3603,7 @@ impl WindowShell {
             }
         }
 
-        match view_kind {
+        match effective_view_kind {
             ExplorerViewKind::Home => {
                 self.home_view
                     .render(&ctx, &mut self.renderer, &theme, icon_cache.as_mut());
@@ -3397,7 +3754,7 @@ impl WindowShell {
         let sidebar_key = self.sidebar.collect_uia_nodes(root_key, &mut nodes);
 
         let loc = location_of(self.workspace.active_context());
-        let view_kind = location_to_view_kind(&loc);
+        let view_kind = self.effective_active_view_kind();
         let pane_idx = self.workspace.active_pane_index().min(1);
         let mut root_children = vec![chrome_key, sidebar_key];
         let mut focus_key = None;
@@ -3821,6 +4178,7 @@ impl WindowShell {
         }
         self.renderer.trim_memory();
         self.renderer = D2DRenderer::new();
+        self.local_search_gen.fetch_add(1, Ordering::AcqRel);
         self.chrome.shutdown();
         self.file_ops.stop();
         self.engine.stop();
@@ -3877,6 +4235,14 @@ impl WindowShell {
                     drop(Box::from_raw(
                         m.lParam.0 as *mut (usize, IndexedSearchResponse),
                     ));
+                }
+            }
+        });
+        drain_owned_messages_on_destroy(self.hwnd, K_WM_APP_LOCAL_SEARCH_READY, |m| {
+            if m.lParam.0 != 0 {
+                // SAFETY: Local fallback search boxed `LocalSearchResultMsg` into `LPARAM`.
+                unsafe {
+                    drop(Box::from_raw(m.lParam.0 as *mut LocalSearchResultMsg));
                 }
             }
         });
@@ -4357,15 +4723,20 @@ impl WindowShell {
             WM_ACTIVATE => {
                 let active = (wparam.0 & 0xFFFF) != 0;
                 self.window_active = active;
-                if active
-                    && let Some(sd) = self.settings_dialog.as_ref()
+                if !active {
+                    self.nc_max_state.hovered = false;
+                    self.nc_max_state.pressed = false;
+                    self.chrome.set_maximize_hovered(false);
+                    self.chrome.set_maximize_pressed(false);
+                } else if let Some(sd) = self.settings_dialog.as_ref()
                     && !sd.is_visible()
                 {
                     self.reload_settings_from_disk();
                 }
                 self.request_repaint();
-                // SAFETY: Forwarding activation.
-                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+                // Return 0 directly (matching C++ WindowShell): forwarding WM_ACTIVATE to
+                // DefWindowProcW causes Windows to paint native caption buttons over our custom frame.
+                LRESULT(0)
             }
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
@@ -4446,8 +4817,7 @@ impl WindowShell {
                 } else {
                     repaint |= self.chrome.on_mouse_move(x, y);
                     repaint |= self.sidebar.on_mouse_move(x, y, self.current_rects.sidebar);
-                    let loc = location_of(self.workspace.active_context());
-                    match location_to_view_kind(&loc) {
+                    match self.effective_active_view_kind() {
                         ExplorerViewKind::Home => repaint |= self.home_view.on_mouse_move(x, y),
                         ExplorerViewKind::ThisPc => {
                             repaint |= self.this_pc_view.on_mouse_move(x, y);
@@ -4553,8 +4923,7 @@ impl WindowShell {
                         .inspector
                         .on_lbutton_down(x, y, self.current_rects.inspector);
                 } else {
-                    let loc = location_of(self.workspace.active_context());
-                    match location_to_view_kind(&loc) {
+                    match self.effective_active_view_kind() {
                         ExplorerViewKind::Home => {
                             self.focus_region = FocusRegion::CenterView;
                             handled = self.home_view.on_lbutton_down(x, y, ctrl, shift);
@@ -4665,8 +5034,7 @@ impl WindowShell {
                 let mut repaint = self
                     .sidebar
                     .on_lbutton_dblclk(x, y, self.current_rects.sidebar);
-                let loc = location_of(self.workspace.active_context());
-                match location_to_view_kind(&loc) {
+                match self.effective_active_view_kind() {
                     ExplorerViewKind::Home => repaint |= self.home_view.on_lbutton_dblclk(x, y),
                     ExplorerViewKind::ThisPc => {
                         repaint |= self.this_pc_view.on_lbutton_dblclk(x, y);
@@ -4714,8 +5082,7 @@ impl WindowShell {
             }
             WM_RBUTTONDOWN => {
                 let (x, y) = self.dip_from_lparam(lparam);
-                let loc = location_of(self.workspace.active_context());
-                match location_to_view_kind(&loc) {
+                match self.effective_active_view_kind() {
                     ExplorerViewKind::DiskMap => {
                         let _ = self.disk_map.on_rbutton_down(x, y);
                     }
@@ -4758,8 +5125,7 @@ impl WindowShell {
                     self.drain_actions();
                     return LRESULT(0);
                 }
-                let loc = location_of(self.workspace.active_context());
-                match location_to_view_kind(&loc) {
+                match self.effective_active_view_kind() {
                     ExplorerViewKind::Home => {
                         let _ = self.home_view.on_rbutton_up(x, y, raw_pt);
                     }
@@ -4827,8 +5193,7 @@ impl WindowShell {
                         self.inspector
                             .on_mouse_wheel(x, y, delta, self.current_rects.inspector);
                 } else {
-                    let loc = location_of(self.workspace.active_context());
-                    match location_to_view_kind(&loc) {
+                    match self.effective_active_view_kind() {
                         ExplorerViewKind::Home => {
                             repaint = self.home_view.on_mouse_wheel(x, y, delta);
                         }
@@ -4876,10 +5241,9 @@ impl WindowShell {
                 let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
                 // SAFETY: Querying shift key state on UI thread.
                 let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
-                let loc = location_of(self.workspace.active_context());
                 let mut repaint = false;
                 if self.focus_region != FocusRegion::Sidebar {
-                    match location_to_view_kind(&loc) {
+                    match self.effective_active_view_kind() {
                         ExplorerViewKind::Home => repaint = self.home_view.on_key_down(vk),
                         ExplorerViewKind::ThisPc => repaint = self.this_pc_view.on_key_down(vk),
                         ExplorerViewKind::Gallery => repaint = self.gallery_view.on_key_down(vk),
@@ -4903,8 +5267,7 @@ impl WindowShell {
                 LRESULT(0)
             }
             WM_CHAR => {
-                let loc = location_of(self.workspace.active_context());
-                let vk = location_to_view_kind(&loc);
+                let vk = self.effective_active_view_kind();
                 if self.focus_region != FocusRegion::Sidebar
                     && (vk == ExplorerViewKind::Folder || vk == ExplorerViewKind::Search)
                     && let Some(ch) = char::from_u32(wparam.0 as u32)
@@ -4979,50 +5342,39 @@ impl WindowShell {
                         unsafe { Box::from_raw(lparam.0 as *mut (usize, IndexedSearchResponse)) };
                     let (pane_idx, resp) = *boxed;
                     let idx = pane_idx.min(1);
-                    if resp.request_id == self.panes[idx].last_search_request_id {
-                        if resp.status == IndexedSearchStatus::Unavailable
-                            && self.panes[idx].search_state.active
-                        {
-                            let fallback_dir = self.panes[idx].current_loaded_path.clone();
-                            let query_lower = self.panes[idx].search_state.query.to_lowercase();
-                            let terms: Vec<&str> = query_lower.split_whitespace().collect();
-                            let show_hidden = self.settings.show_hidden_files;
-                            let mut items = Vec::new();
-                            if !fallback_dir.is_empty()
-                                && let Some(dir) =
-                                    EngineClient::enum_directory_local_fallback(&fallback_dir)
+                    if resp.request_id == self.panes[idx].last_search_request_id
+                        && self.panes[idx].search_state.active
+                    {
+                        let needs_local_fallback = resp.status == IndexedSearchStatus::Unavailable
+                            || (resp.candidates.is_empty() && !self.engine_has_coverage);
+                        if needs_local_fallback {
+                            let loc = location_of(self.workspace.active_context());
+                            let everywhere = self.panes[idx].search_state.scope_everywhere;
+                            let scope_path = if everywhere
+                                || location_to_view_kind(&loc) != ExplorerViewKind::Folder
                             {
-                                for entry in &dir.entries {
-                                    if !show_hidden
-                                        && (entry.attributes & FILE_ATTRIBUTE_HIDDEN.0) != 0
-                                    {
-                                        continue;
-                                    }
-                                    let mut item =
-                                        snapshot_entry_to_explorer_item(&fallback_dir, entry, true);
-                                    let name_lower = item.name.to_lowercase();
-                                    if terms.iter().all(|t| name_lower.contains(t)) {
-                                        item.match_tier = if name_lower == query_lower {
-                                            SearchMatchTier::Exact
-                                        } else if name_lower.starts_with(&query_lower) {
-                                            SearchMatchTier::Prefix
-                                        } else {
-                                            SearchMatchTier::Substring
-                                        };
-                                        items.push(item);
-                                    }
+                                String::new()
+                            } else {
+                                loc.path().to_owned()
+                            };
+                            let mut effective_query = self.panes[idx].search_state.query.clone();
+                            let ss = &self.panes[idx].search_state;
+                            for chip in [&ss.type_chip, &ss.date_chip, &ss.size_chip] {
+                                if !chip.is_empty() {
+                                    effective_query.push(' ');
+                                    effective_query.push_str(chip);
                                 }
                             }
-                            let sort_field = self.panes[idx].file_list.sort_field();
-                            let sort_asc = self.panes[idx].file_list.sort_ascending();
-                            FileListView::sort_items(&mut items, sort_field, sort_asc);
-                            self.panes[idx].is_partial_fallback = true;
-                            self.panes[idx].file_list.set_items(items, false);
-                            self.refresh_uia_tree();
-                            self.request_repaint();
+                            self.spawn_local_fallback_search(
+                                idx,
+                                effective_query,
+                                scope_path,
+                                everywhere,
+                            );
                             return LRESULT(0);
                         }
                         let persistent = resp.status == IndexedSearchStatus::Completed;
+                        let q_lower = self.panes[idx].search_state.query.to_lowercase();
                         let mut items = Vec::with_capacity(resp.candidates.len());
                         for m in resp.candidates {
                             let name = ff_ui_win32::util::from_wide(&m.name);
@@ -5032,6 +5384,14 @@ impl WindowShell {
                                 String::new()
                             } else {
                                 extract_extension_lower(&name)
+                            };
+                            let name_lower = name.to_lowercase();
+                            let match_tier = if name_lower == q_lower {
+                                SearchMatchTier::Exact
+                            } else if name_lower.starts_with(&q_lower) {
+                                SearchMatchTier::Prefix
+                            } else {
+                                SearchMatchTier::Substring
                             };
                             items.push(ExplorerFileItem {
                                 name: format_display_name(&name, m.is_directory, &ext, true),
@@ -5050,13 +5410,42 @@ impl WindowShell {
                                 is_hidden: false,
                                 folder_size_known: m.is_directory && m.size_bytes > 0,
                                 persistent_indexed: m.persistent_indexed,
-                                match_tier: SearchMatchTier::Substring,
+                                match_tier,
                                 volume_row_id: m.volume_id,
                                 frn: m.id,
                                 ..Default::default()
                             });
                         }
+                        self.panes[idx].search_state.searching = false;
+                        self.panes[idx].file_list.set_loading(false);
+                        self.panes[idx].search_state.result_count = items.len();
+                        self.panes[idx].search_state.truncated = resp.truncated;
                         self.panes[idx].is_partial_fallback = !persistent || resp.truncated;
+                        self.panes[idx].file_list.set_items(items, false);
+                        self.refresh_uia_tree();
+                        self.request_repaint();
+                    }
+                }
+                LRESULT(0)
+            }
+            K_WM_APP_LOCAL_SEARCH_READY => {
+                if lparam.0 != 0 {
+                    // SAFETY: Reclaiming boxed `LocalSearchResultMsg` from local search worker.
+                    let msg = unsafe { Box::from_raw(lparam.0 as *mut LocalSearchResultMsg) };
+                    let idx = msg.pane_idx.min(1);
+                    if msg.generation == self.local_search_gen.load(Ordering::Acquire)
+                        && self.panes[idx].search_state.active
+                    {
+                        let mut items = msg.items;
+                        let sort_field = self.panes[idx].file_list.sort_field();
+                        let sort_asc = self.panes[idx].file_list.sort_ascending();
+                        FileListView::sort_items(&mut items, sort_field, sort_asc);
+                        self.panes[idx].search_state.searching = !msg.final_batch;
+                        self.panes[idx].file_list.set_loading(!msg.final_batch);
+                        self.panes[idx].search_state.result_count = items.len();
+                        self.panes[idx].search_state.truncated = msg.truncated;
+                        self.panes[idx].search_state.elapsed_ms = msg.elapsed_ms;
+                        self.panes[idx].is_partial_fallback = true;
                         self.panes[idx].file_list.set_items(items, false);
                         self.refresh_uia_tree();
                         self.request_repaint();

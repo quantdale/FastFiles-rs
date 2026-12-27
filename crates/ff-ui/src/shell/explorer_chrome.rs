@@ -37,11 +37,13 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1Brush, ID2D1DeviceContext,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_MEASURING_MODE_NATURAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS,
+    DWRITE_MEASURING_MODE_NATURAL, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_METRICS,
 };
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE,
-    FW_NORMAL, HDC, OPAQUE, OUT_DEFAULT_PRECIS, PROOF_QUALITY, SetBkColor, SetBkMode, SetTextColor,
+    FW_NORMAL, HDC, InvalidateRect, OPAQUE, OUT_DEFAULT_PRECIS, PROOF_QUALITY, SetBkColor,
+    SetBkMode, SetTextColor,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::{
@@ -936,8 +938,21 @@ impl ExplorerChrome {
         };
         self.edit_active_d2d = bg_active;
         self.edit_rest_d2d = bg_rest;
-        self.edit_active_bg_color = to_colorref(bg_active).0;
-        self.edit_rest_bg_color = to_colorref(bg_rest).0;
+        // Over dark Mica Alt (DwmExtendFrameIntoClientArea), GDI EDIT background pixels have
+        // alpha=0 and blend additively over the backdrop; use a darker matching GDI brush so the
+        // child EDIT control blends seamlessly into the rounded D2D search pill.
+        let gdi_rest = if high_contrast || !dark {
+            bg_rest
+        } else {
+            ColorF::from_rgb(0x0E0E0E)
+        };
+        let gdi_active = if high_contrast || !dark {
+            bg_active
+        } else {
+            ColorF::from_rgb(0x080808)
+        };
+        self.edit_active_bg_color = to_colorref(gdi_active).0;
+        self.edit_rest_bg_color = to_colorref(gdi_rest).0;
         self.edit_text_color = to_colorref(theme.text).0;
 
         // SAFETY: Creating cached GDI `HBRUSH`es for `WM_CTLCOLOREDIT`.
@@ -951,11 +966,11 @@ impl ExplorerChrome {
         for raw in [self.address_edit, self.search_edit] {
             if raw != 0 {
                 let h = HWND(raw as *mut core::ffi::c_void);
-                apply_native_explorer_theme(
-                    h,
-                    dark && !high_contrast,
-                    NativeExplorerTheme::Explorer,
-                );
+                apply_native_explorer_theme(h, dark && !high_contrast, NativeExplorerTheme::Combo);
+                // SAFETY: Scheduling immediate repaint of themed child `EDIT` control.
+                unsafe {
+                    let _ = InvalidateRect(Some(h), None, true);
+                }
             }
         }
     }
@@ -2065,7 +2080,7 @@ impl ExplorerChrome {
             bottom,
         );
         self.status_div_x = self.status_view_details_rect.left - 6.0;
-        let badge_w = (index_badge_width_dip + 22.0).clamp(76.0, 180.0);
+        let badge_w = (index_badge_width_dip + 30.0).clamp(84.0, 180.0);
         self.status_index_badge_rect = RectF::new(
             self.status_div_x - 6.0 - badge_w,
             top,
@@ -2561,10 +2576,6 @@ impl ExplorerChrome {
                     let brush: ID2D1Brush = b.cast().expect("solid brush");
                     draw_top_rounded_tab(ctx, layout.rect, 6.0, &brush);
                 }
-                if let Some(b) = renderer.solid_brush(to_d2d_color(theme.accent)) {
-                    let brush: ID2D1Brush = b.cast().expect("solid brush");
-                    draw_bottom_accent_bar(ctx, layout.rect, 6.0, &brush);
-                }
             } else if is_hov
                 && let Some(b) = renderer.solid_brush(to_d2d_color(theme.tab_inactive_hover))
             {
@@ -2685,6 +2696,28 @@ impl ExplorerChrome {
         );
 
         // Caption buttons (Min, Max/Restore, Close)
+        // Paint an opaque Mica-matched backing over the 3-button caption strip so DWM's
+        // behind-the-swap-chain classic caption glyphs never ghost through transparent pixels.
+        let caption_strip = RectF::new(
+            self.caption_min_rect.left,
+            self.caption_min_rect.top,
+            self.caption_close_rect.right,
+            self.caption_close_rect.bottom,
+        );
+        let caption_back = if system_high_contrast() {
+            theme.background
+        } else if self.dark {
+            ColorF::from_rgb(0x1E1E1E)
+        } else {
+            theme.mica_plate_opaque
+        };
+        if let Some(b) = renderer.solid_brush(to_d2d_color(caption_back)) {
+            let d2d_strip = to_d2d_rect(caption_strip);
+            // SAFETY: Occluding behind-swap-chain DWM caption button region cleanly.
+            unsafe {
+                ctx.FillRectangle(&d2d_strip, b);
+            }
+        }
         let cap_alpha = if window_active { 1.0 } else { 0.55 };
         for (kind, rect, glyph, is_close) in [
             (
@@ -2899,9 +2932,15 @@ impl ExplorerChrome {
             }
         }
 
-        // Search box well
+        // Search box well (translucent over Mica Alt matching Address Bar when resting)
         let search_bg = if self.search_focused {
-            self.edit_active_d2d
+            if renderer.mica_active() && !system_high_contrast() {
+                theme.input_active_bg
+            } else {
+                self.edit_active_d2d
+            }
+        } else if renderer.mica_active() && !system_high_contrast() {
+            theme.control_fill
         } else {
             self.edit_rest_d2d
         };
@@ -2917,6 +2956,12 @@ impl ExplorerChrome {
         if let Some(b) = renderer.solid_brush(to_d2d_color(search_stroke)) {
             let brush: ID2D1Brush = b.cast().expect("solid brush");
             draw_rounded_rect(ctx, to_d2d_rect(self.search_box_rect), &brush, 6.0, 1.0);
+        }
+        if self.search_focused
+            && let Some(b) = renderer.solid_brush(to_d2d_color(theme.accent))
+        {
+            let brush: ID2D1Brush = b.cast().expect("solid brush");
+            draw_bottom_accent_bar(ctx, self.search_box_rect, 6.0, &brush);
         }
         if self.has_search_text {
             if self.hovered.kind == HitKind::SearchClear
@@ -3398,23 +3443,60 @@ impl ExplorerChrome {
             theme.text_secondary,
         );
 
-        let (badge_bg, badge_fg) = if status.engine_connected && status.privileged_live_index {
-            (theme.badge_active_bg, theme.badge_active_text)
-        } else if status.engine_connected {
-            (theme.selection_soft, theme.accent)
+        let (dot_color, badge_bg, badge_fg) =
+            if status.engine_connected && status.privileged_live_index {
+                (theme.badge_active_text, theme.control_fill, theme.text)
+            } else if status.engine_connected {
+                (theme.warning, theme.control_fill, theme.text_secondary)
+            } else {
+                (
+                    theme.badge_degraded_text,
+                    theme.control_fill,
+                    theme.text_secondary,
+                )
+            };
+        let pill_fill = if self.hovered.kind == HitKind::StatusIndexBadge {
+            theme.control_hover
         } else {
-            (theme.badge_degraded_bg, theme.badge_degraded_text)
+            badge_bg
         };
-        if let Some(b) = renderer.solid_brush(to_d2d_color(badge_bg)) {
+        if let Some(b) = renderer.solid_brush(to_d2d_color(pill_fill)) {
             let brush: ID2D1Brush = b.cast().expect("solid brush");
-            fill_rounded_rect(ctx, to_d2d_rect(self.status_index_badge_rect), &brush, 11.0);
+            fill_rounded_rect(ctx, to_d2d_rect(self.status_index_badge_rect), &brush, 10.0);
         }
-        draw_text_format(
+        if let Some(b) = renderer.solid_brush(to_d2d_color(theme.control_stroke)) {
+            let brush: ID2D1Brush = b.cast().expect("solid brush");
+            draw_rounded_rect(
+                ctx,
+                to_d2d_rect(self.status_index_badge_rect),
+                &brush,
+                10.0,
+                1.0,
+            );
+        }
+        if let Some(b) = renderer.solid_brush(to_d2d_color(dot_color)) {
+            let brush: ID2D1Brush = b.cast().expect("solid brush");
+            let cy = (self.status_index_badge_rect.top + self.status_index_badge_rect.bottom) * 0.5;
+            let dot_r = RectF::new(
+                self.status_index_badge_rect.left + 8.0,
+                cy - 3.0,
+                self.status_index_badge_rect.left + 14.0,
+                cy + 3.0,
+            );
+            fill_rounded_rect(ctx, to_d2d_rect(dot_r), &brush, 3.0);
+        }
+        let badge_text_rect = RectF::new(
+            self.status_index_badge_rect.left + 18.0,
+            self.status_index_badge_rect.top,
+            self.status_index_badge_rect.right - 6.0,
+            self.status_index_badge_rect.bottom,
+        );
+        draw_text_format_leading(
             ctx,
             renderer,
             TextStyle::Caption,
             &self.cached_index_badge_text,
-            self.status_index_badge_rect,
+            badge_text_rect,
             badge_fg,
         );
 
@@ -3632,8 +3714,12 @@ fn draw_text_format(
     };
     let wide = to_wide(text);
     let d2d_r = to_d2d_rect(rect);
-    // SAFETY: Drawing single-line text clipped to `rect`.
+    // SAFETY: Temporarily centering horizontal alignment so chips, pills, and icons center cleanly.
     unsafe {
+        let prev = fmt.GetTextAlignment();
+        if prev != DWRITE_TEXT_ALIGNMENT_CENTER {
+            let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
         ctx.DrawText(
             &wide,
             &fmt,
@@ -3642,6 +3728,9 @@ fn draw_text_format(
             D2D1_DRAW_TEXT_OPTIONS_CLIP,
             DWRITE_MEASURING_MODE_NATURAL,
         );
+        if prev != DWRITE_TEXT_ALIGNMENT_CENTER {
+            let _ = fmt.SetTextAlignment(prev);
+        }
     }
 }
 

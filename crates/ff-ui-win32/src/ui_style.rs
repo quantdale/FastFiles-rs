@@ -12,9 +12,9 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
-    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_METRICS,
-    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
-    IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
+    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Gdi::{
     CreateSolidBrush, DeleteObject, GetStockObject, GetSysColor, HDC, HGDIOBJ, NULL_PEN, RoundRect,
@@ -391,30 +391,35 @@ pub fn draw_text_centered(
     rect: D2D_RECT_F,
     brush: &ID2D1Brush,
 ) {
-    if text.is_empty() {
+    if text.is_empty() || rect.right <= rect.left || rect.bottom <= rect.top {
         return;
     }
     let wide: Vec<u16> = text.encode_utf16().collect();
-    // SAFETY: `format` is a valid `IDWriteTextFormat`.
-    let font_size = unsafe { format.GetFontSize() };
-    let text_height = font_size * 1.4;
-    let center_y = (rect.top + rect.bottom) * 0.5;
-    let layout_rect = D2D_RECT_F {
-        left: rect.left,
-        top: center_y - text_height * 0.5,
-        right: rect.right,
-        bottom: center_y + text_height * 0.5,
-    };
-    // SAFETY: `ctx`, `format`, `wide`, and `brush` are valid Direct2D/DirectWrite objects.
+    // SAFETY: Temporarily centering horizontal and vertical text alignment on `format`,
+    // drawing clipped within `rect`, and restoring the prior alignment values.
     unsafe {
+        let prev_h = format.GetTextAlignment();
+        let prev_v = format.GetParagraphAlignment();
+        if prev_h != DWRITE_TEXT_ALIGNMENT_CENTER {
+            let _ = format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
+        if prev_v != DWRITE_PARAGRAPH_ALIGNMENT_CENTER {
+            let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
         ctx.DrawText(
             &wide,
             format,
-            &layout_rect,
+            &rect,
             brush,
             D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
             DWRITE_MEASURING_MODE_NATURAL,
         );
+        if prev_h != DWRITE_TEXT_ALIGNMENT_CENTER {
+            let _ = format.SetTextAlignment(prev_h);
+        }
+        if prev_v != DWRITE_PARAGRAPH_ALIGNMENT_CENTER {
+            let _ = format.SetParagraphAlignment(prev_v);
+        }
     }
 }
 
