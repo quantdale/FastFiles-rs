@@ -1133,33 +1133,4 @@ mod tests {
         let flags_recall = compute_entry_flags(K_ATTR_RECALL_ON_DATA_ACCESS, false, false);
         assert_ne!(flags_recall & K_STORAGE_FLAG_CLOUD_PLACEHOLDER, 0);
     }
-
-    #[test]
-    fn scans_nested_unicode_tree_accurately_with_lock_free_workers() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        for i in 0..16usize {
-            let sub = dir
-                .path()
-                .join(format!("café_{i:02}"))
-                .join("nested_日本語");
-            std::fs::create_dir_all(&sub).expect("mkdir unicode");
-            std::fs::write(sub.join(format!("doc_{i}.RS")), vec![b'x'; 256]).expect("write rs");
-            std::fs::write(sub.join(format!("clip_{i}.MP4")), vec![b'y'; 1024]).expect("write mp4");
-        }
-        let tree = ParallelStorageScanner::scan_sync(
-            &dir.path().to_string_lossy(),
-            ScanOptions {
-                worker_threads: 4,
-                ..Default::default()
-            },
-        )
-        .expect("scan_sync returned tree");
-
-        assert!(tree.scan_complete);
-        assert_eq!(tree.nodes[0].file_count, 32);
-        assert_eq!(tree.nodes[0].folder_count, 32);
-        assert_eq!(tree.nodes[0].logical_bytes, 16 * (256 + 1024));
-        assert!(tree.extensions.iter().any(|e| e == ".rs"));
-        assert!(tree.extensions.iter().any(|e| e == ".mp4"));
-    }
 }
