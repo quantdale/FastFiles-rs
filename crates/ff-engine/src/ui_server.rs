@@ -1225,9 +1225,9 @@ impl UiServer {
             let mut removed_indexed = 0usize;
             let mut removed_degraded = 0usize;
             ws.directories.retain(|_, entry| {
-                let drop_entry = normalized_roots
-                    .iter()
-                    .any(|root| is_same_or_descendant_windows_path_u16(&entry.canonical_path, root));
+                let drop_entry = normalized_roots.iter().any(|root| {
+                    is_same_or_descendant_windows_path_u16(&entry.canonical_path, root)
+                });
                 if drop_entry {
                     if entry.indexed_backed {
                         removed_indexed += 1;
@@ -1631,7 +1631,13 @@ mod tests {
             Arc::clone(&pipeline),
             Arc::clone(&volume_mgr),
         ));
-        let server = UiServer::new(pipeline, Arc::clone(&publisher), watcher, volume_mgr, crawler);
+        let server = UiServer::new(
+            pipeline,
+            Arc::clone(&publisher),
+            watcher,
+            volume_mgr,
+            crawler,
+        );
 
         let initial_gen = publisher.current_generation();
         server.publish_snapshot();

@@ -175,7 +175,10 @@ pub fn apply_fixup_and_validate(record: &mut [u8], bytes_per_sector: u32) -> Fix
         return FixupResult::NotInUse;
     }
 
-    let usa_offset = usize::from(le_u16_unchecked_in_chunk(hdr, OFFSET_UPDATE_SEQ_ARRAY_OFFSET));
+    let usa_offset = usize::from(le_u16_unchecked_in_chunk(
+        hdr,
+        OFFSET_UPDATE_SEQ_ARRAY_OFFSET,
+    ));
     let usa_size = usize::from(le_u16_unchecked_in_chunk(hdr, OFFSET_UPDATE_SEQ_ARRAY_SIZE));
 
     // Fast path for the standard 1024-byte (2-sector) NTFS MFT record.
@@ -196,7 +199,10 @@ pub fn apply_fixup_and_validate(record: &mut [u8], bytes_per_sector: u32) -> Fix
         let usn = [u0, u1];
         let true0 = [t0_0, t0_1];
         let true1 = [t1_0, t1_1];
-        let tail0 = [record[UPDATE_SEQUENCE_STRIDE - 2], record[UPDATE_SEQUENCE_STRIDE - 1]];
+        let tail0 = [
+            record[UPDATE_SEQUENCE_STRIDE - 2],
+            record[UPDATE_SEQUENCE_STRIDE - 1],
+        ];
         let tail1 = [
             record[UPDATE_SEQUENCE_STRIDE * 2 - 2],
             record[UPDATE_SEQUENCE_STRIDE * 2 - 1],
@@ -292,8 +298,7 @@ pub fn parse_mft_attributes(record: &[u8]) -> Option<ParsedMftRecord> {
         hdr,
         OFFSET_FIRST_ATTRIBUTE_OFFSET,
     ));
-    let bytes_in_use =
-        usize::try_from(le_u32_unchecked_in_chunk(hdr, OFFSET_BYTES_IN_USE)).ok()?;
+    let bytes_in_use = usize::try_from(le_u32_unchecked_in_chunk(hdr, OFFSET_BYTES_IN_USE)).ok()?;
     let header_flags = le_u16_unchecked_in_chunk(hdr, OFFSET_FLAGS);
 
     if bytes_in_use > record.len()
@@ -1211,11 +1216,17 @@ mod tests {
         write_u16_le(&mut r4k.buf, 510, 0xA001);
         write_u16_le(&mut r4k.buf, 4094, 0xA008);
         r4k.finalize(0x4444, true);
-        assert_eq!(apply_fixup_and_validate(&mut r4k.buf, 4096), FixupResult::Ok);
+        assert_eq!(
+            apply_fixup_and_validate(&mut r4k.buf, 4096),
+            FixupResult::Ok
+        );
         assert_eq!(read_u16_le(&r4k.buf, 510), Some(0xA001));
         assert_eq!(read_u16_le(&r4k.buf, 4094), Some(0xA008));
         // Idempotent second call.
-        assert_eq!(apply_fixup_and_validate(&mut r4k.buf, 4096), FixupResult::Ok);
+        assert_eq!(
+            apply_fixup_and_validate(&mut r4k.buf, 4096),
+            FixupResult::Ok
+        );
 
         // 1024-byte record with exact max valid USA offset (504 -> ends at 510).
         let mut max_usa = SyntheticMftBuilder::new(1024, 0x0001);

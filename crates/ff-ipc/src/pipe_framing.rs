@@ -853,8 +853,7 @@ where
             return (FrameReadStatus::ResourceFailure, None);
         }
     };
-    if op.buffer.capacity() < FRAME_HEADER_SIZE
-        && op.buffer.try_reserve(FRAME_HEADER_SIZE).is_err()
+    if op.buffer.capacity() < FRAME_HEADER_SIZE && op.buffer.try_reserve(FRAME_HEADER_SIZE).is_err()
     {
         return_pending_io(op);
         set_win32_last_error(ERROR_NOT_ENOUGH_MEMORY);

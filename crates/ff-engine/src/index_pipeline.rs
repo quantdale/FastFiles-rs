@@ -380,7 +380,8 @@ impl CompiledVolumeRules {
                 CachedDirRule::SubtreeUniform(inc) => {
                     let inc = *inc;
                     if is_dir {
-                        self.dir_cache.insert(frn, CachedDirRule::SubtreeUniform(inc));
+                        self.dir_cache
+                            .insert(frn, CachedDirRule::SubtreeUniform(inc));
                     }
                     return inc;
                 }
@@ -1153,15 +1154,17 @@ impl IndexPipeline {
                 } = *s;
                 let mut rebuild_ok =
                     projection.rebuild_volume_from_store(store, meta.row_id, meta.entry_count);
-                if rebuild_ok
-                    && let Some(compiled) = compiled_volume_rules.get_mut(&meta.row_id)
-                {
+                if rebuild_ok && let Some(compiled) = compiled_volume_rules.get_mut(&meta.row_id) {
                     compiled.clear_cache();
                     let mut rule_excluded = Vec::new();
                     let mut scratch = Vec::with_capacity(256);
                     let read_ok = store.for_each_entry(meta.row_id, |rec| {
-                        if !compiled.is_entry_included(projection, meta.row_id, rec.id, &mut scratch)
-                        {
+                        if !compiled.is_entry_included(
+                            projection,
+                            meta.row_id,
+                            rec.id,
+                            &mut scratch,
+                        ) {
                             rule_excluded.push(EntryChange::remove(rec.id));
                         }
                     });
@@ -5676,17 +5679,15 @@ mod tests {
         }
 
         // Check every entry twice (cold miss + warm cache hit) against reference implementation.
-        let all_frns = [5, 10, 11, 12, 13, 14, 15, 20, 21, 30, 31, 32, 40, 41, 50, 100];
+        let all_frns = [
+            5, 10, 11, 12, 13, 14, 15, 20, 21, 30, 31, 32, 40, 41, 50, 100,
+        ];
         for _pass in 0..2 {
             for &frn in &all_frns {
                 let expected =
                     is_entry_included_with(&proj, Some(&setting), vol_id, FileId::from_ntfs(frn));
-                let actual = compiled.is_entry_included(
-                    &proj,
-                    vol_id,
-                    FileId::from_ntfs(frn),
-                    &mut scratch,
-                );
+                let actual =
+                    compiled.is_entry_included(&proj, vol_id, FileId::from_ntfs(frn), &mut scratch);
                 assert_eq!(actual, expected, "mismatch for FRN {frn}");
             }
         }

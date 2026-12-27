@@ -298,7 +298,11 @@ mod tests {
             for &b in &samples {
                 let bu: Vec<u16> = b.encode_utf16().collect();
                 let expected = compare_string_ordinal(&au, &bu, true);
-                assert_eq!(compare_windows_path_u16(&au, &bu), expected, "u16: {a:?} vs {b:?}");
+                assert_eq!(
+                    compare_windows_path_u16(&au, &bu),
+                    expected,
+                    "u16: {a:?} vs {b:?}"
+                );
                 assert_eq!(compare_windows_path(a, b), expected, "str: {a:?} vs {b:?}");
                 assert_eq!(
                     windows_path_equal_u16(&au, &bu),

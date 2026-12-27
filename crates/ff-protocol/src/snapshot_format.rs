@@ -267,10 +267,8 @@ fn add_wide_bytes(current: usize, len_units: usize) -> Option<usize> {
 #[inline(always)]
 fn write_u16_le_slice(dst: &mut [u8], units: &[u16]) {
     debug_assert_eq!(dst.len(), units.len() * 2);
-    let chunks = dst.as_chunks_mut::<2>().0;
-    let n = chunks.len().min(units.len());
-    for i in 0..n {
-        chunks[i] = units[i].to_le_bytes();
+    for (chunk, &u) in dst.as_chunks_mut::<2>().0.iter_mut().zip(units) {
+        *chunk = u.to_le_bytes();
     }
 }
 
@@ -299,7 +297,9 @@ where
             return 0;
         };
         let name_units: u64 = dir.entries.iter().map(|e| u64::from(e.name_len)).sum();
-        let Some(name_bytes) = usize::try_from(name_units).ok().and_then(|n| n.checked_mul(2))
+        let Some(name_bytes) = usize::try_from(name_units)
+            .ok()
+            .and_then(|n| n.checked_mul(2))
         else {
             return 0;
         };
@@ -312,21 +312,29 @@ where
 }
 
 struct SliceWriter<'a> {
-    dst: &'a mut [u8],
-    offset: usize,
+    remaining: &'a mut [u8],
 }
 
 impl<'a> SliceWriter<'a> {
-    #[inline]
+    #[inline(always)]
+    fn new(dst: &'a mut [u8]) -> Self {
+        Self { remaining: dst }
+    }
+
+    #[inline(always)]
+    fn take_mut(&mut self, len: usize) -> Option<&mut [u8]> {
+        let rest = std::mem::take(&mut self.remaining);
+        let (head, tail) = rest.split_at_mut_checked(len)?;
+        self.remaining = tail;
+        Some(head)
+    }
+
+    #[inline(always)]
     fn write_u32(&mut self, val: u32) -> bool {
-        let Some(end) = self.offset.checked_add(4) else {
-            return false;
-        };
-        let Some(target) = self.dst.get_mut(self.offset..end) else {
+        let Some(target) = self.take_mut(4) else {
             return false;
         };
         target.copy_from_slice(&val.to_le_bytes());
-        self.offset = end;
         true
     }
 
@@ -355,10 +363,7 @@ impl<'a> SliceWriter<'a> {
         else {
             return false;
         };
-        let Some(end) = self.offset.checked_add(total) else {
-            return false;
-        };
-        let Some(buf) = self.dst.get_mut(self.offset..end) else {
+        let Some(buf) = self.take_mut(total) else {
             return false;
         };
         buf[0..4].copy_from_slice(&path_len.to_le_bytes());
@@ -372,7 +377,6 @@ impl<'a> SliceWriter<'a> {
         tail[28..36].copy_from_slice(&parent_id_low.to_le_bytes());
         tail[36..44].copy_from_slice(&parent_id_high.to_le_bytes());
         tail[44..48].copy_from_slice(&entry_count.to_le_bytes());
-        self.offset = end;
         true
     }
 
@@ -403,10 +407,7 @@ impl<'a> SliceWriter<'a> {
         let Some(total) = (ENTRY_FIXED_BYTES + 4).checked_add(name_bytes) else {
             return false;
         };
-        let Some(end) = self.offset.checked_add(total) else {
-            return false;
-        };
-        let Some(buf) = self.dst.get_mut(self.offset..end) else {
+        let Some(buf) = self.take_mut(total) else {
             return false;
         };
         let alloc_bytes = if allocated_size_known {
@@ -432,7 +433,6 @@ impl<'a> SliceWriter<'a> {
         fixed[70..78].copy_from_slice(&parent_id_high.to_le_bytes());
         fixed[78..82].copy_from_slice(&name_len.to_le_bytes());
         write_u16_le_slice(name_dst, name);
-        self.offset = end;
         true
     }
 }
@@ -508,10 +508,7 @@ pub fn serialize_snapshot_to(
     let Ok(dir_count) = u32::try_from(directories.len()) else {
         return false;
     };
-    let mut w = SliceWriter {
-        dst: destination,
-        offset: 0,
-    };
+    let mut w = SliceWriter::new(destination);
     if !w.write_u32(dir_count) {
         return false;
     }
@@ -565,10 +562,7 @@ where
     let Ok(dir_count) = u32::try_from(dir_count_usize) else {
         return false;
     };
-    let mut w = SliceWriter {
-        dst: destination,
-        offset: 0,
-    };
+    let mut w = SliceWriter::new(destination);
     if !w.write_u32(dir_count) {
         return false;
     }

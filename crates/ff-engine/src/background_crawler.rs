@@ -231,12 +231,9 @@ impl BackgroundVolumeCrawler {
             let idle_sig = (settings_gen, current_drive_mask, current_paused_mask);
             if last_idle_signature == Some(idle_sig) {
                 let now = Instant::now();
-                let any_refresh_due = self
-                    .state
-                    .lock()
-                    .completed_drives
-                    .values()
-                    .any(|done_at| now.duration_since(*done_at) >= K_COMPLETED_DRIVE_REFRESH_INTERVAL);
+                let any_refresh_due = self.state.lock().completed_drives.values().any(|done_at| {
+                    now.duration_since(*done_at) >= K_COMPLETED_DRIVE_REFRESH_INTERVAL
+                });
                 if !any_refresh_due {
                     let mut guard = self.state.lock();
                     if !self.running_atomic.load(Ordering::Acquire) {
