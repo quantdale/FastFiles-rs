@@ -1,5 +1,7 @@
 //! Persistent SQLite WAL + FTS5 index store and bounded in-memory projection.
 
+pub mod compact_cache;
+pub mod compact_index;
 pub mod entry_record;
 pub mod flat_children_map;
 pub mod flat_hash_map;

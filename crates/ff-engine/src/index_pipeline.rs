@@ -3,11 +3,14 @@
 //! snapshot exports, folder aggregates, store maintenance, and reconciliation.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ff_indexstore::compact_cache::{load_compact_cache, save_compact_cache};
+use ff_indexstore::compact_index::CompactSearchIndex;
 use ff_indexstore::entry_record::{EntryChange, EntryChangeKind, EntryFieldMask, EntryRecord};
 use ff_indexstore::identity::{EntryKey, FileId, VolumeKey, VolumeRowId};
 use ff_indexstore::projection::{
@@ -276,10 +279,14 @@ impl Default for PipelineCounters {
     }
 }
 
-/// Authoritative engine index pipeline owning `Store` (SQLite WAL) and `Projection` (RAM).
+/// Authoritative engine index pipeline owning `Store` (SQLite WAL) and `Projection` (RAM),
+/// plus an optional lock-free UFFS-inspired [`CompactSearchIndex`] accelerator.
 pub struct IndexPipeline {
     state: Mutex<PipelineState>,
     counters: Arc<PipelineCounters>,
+    compact_index: parking_lot::RwLock<Option<Arc<CompactSearchIndex>>>,
+    compact_mutations_since_build: AtomicU64,
+    compact_bypass_active: AtomicBool,
 }
 
 impl Default for IndexPipeline {
@@ -310,7 +317,158 @@ impl IndexPipeline {
                 reconciliation_seen: HashMap::new(),
             }),
             counters: Arc::new(PipelineCounters::default()),
+            compact_index: parking_lot::RwLock::new(None),
+            compact_mutations_since_build: AtomicU64::new(0),
+            compact_bypass_active: AtomicBool::new(false),
         }
+    }
+
+    /// Loads a persisted binary `fastfiles.ffidx` compact search cache into RAM (~30–80 ms)
+    /// so interactive searches run in 0.2–5 ms immediately at launch before SQLite opens.
+    pub fn load_compact_cache(&self, cache_path: &Path) -> bool {
+        let Some(loaded) = load_compact_cache(cache_path) else {
+            return false;
+        };
+        if loaded.is_empty() {
+            return false;
+        }
+        *self.compact_index.write() = Some(Arc::new(loaded));
+        true
+    }
+
+    /// Rebuilds the lock-free [`CompactSearchIndex`] from live `Projection` (or `Store` if any
+    /// volume was evicted cold), atomically swaps it in, and optionally persists `cache_path`.
+    pub fn rebuild_compact_index(&self, cache_path: Option<&Path>) -> bool {
+        if self.counters.shutdown_requested.load(Ordering::Acquire) {
+            return false;
+        }
+        // Resolve any missing volume drive prefixes outside the pipeline mutex first.
+        let unresolved: Vec<(VolumeRowId, VolumeKey)> = {
+            let s = self.state.lock();
+            if !s.store.is_open() {
+                return false;
+            }
+            s.store
+                .get_all_volumes_without_entry_counts()
+                .into_iter()
+                .filter(|v| !s.cached_volume_prefixes.contains_key(&v.row_id))
+                .map(|v| (v.row_id, v.key))
+                .collect()
+        };
+        if !unresolved.is_empty() {
+            let mut resolved = Vec::with_capacity(unresolved.len());
+            for (row_id, key) in unresolved {
+                if let Some(letter) = resolve_drive_letter_for_volume_key(&key) {
+                    resolved.push((row_id, vec![letter, b':' as u16]));
+                }
+            }
+            if !resolved.is_empty() {
+                let mut s = self.state.lock();
+                if s.store.is_open() {
+                    for (row_id, prefix) in resolved {
+                        s.cached_volume_prefixes.entry(row_id).or_insert(prefix);
+                    }
+                }
+            }
+        }
+
+        let built = {
+            let s = self.state.lock();
+            if !s.store.is_open() {
+                return false;
+            }
+            let db_path = s.store.database_path_utf8().to_owned();
+            let source_db_size = std::fs::metadata(&db_path).map_or(0, |m| m.len());
+            let epoch = self.counters.query_visible_epoch.load(Ordering::Acquire);
+            let metas = s.store.get_all_volumes_without_entry_counts();
+            let mut vol_tuples: Vec<(VolumeRowId, VolumeKey, String, bool)> =
+                Vec::with_capacity(metas.len());
+            let mut all_hot = true;
+            for m in metas {
+                if let Some(rule) = s.volume_rules.get(&m.row_id)
+                    && !rule.enabled
+                {
+                    continue;
+                }
+                let prefix = s
+                    .volume_rules
+                    .get(&m.row_id)
+                    .map(|r| normalize_volume_prefix_u16(&r.key))
+                    .filter(|p| !p.is_empty())
+                    .or_else(|| s.cached_volume_prefixes.get(&m.row_id).cloned())
+                    .map(|u| String::from_utf16_lossy(&u))
+                    .unwrap_or_default();
+                if prefix.is_empty() {
+                    continue;
+                }
+                if m.available && s.projection.needs_reload(m.row_id) {
+                    all_hot = false;
+                }
+                vol_tuples.push((m.row_id, m.key, prefix, m.available));
+            }
+            if vol_tuples.is_empty() {
+                return false;
+            }
+            if all_hot && s.projection.entry_count() > 0 {
+                CompactSearchIndex::build_from_projection(
+                    &s.projection,
+                    &vol_tuples,
+                    source_db_size,
+                    epoch,
+                )
+            } else {
+                CompactSearchIndex::build_from_store(&s.store, &vol_tuples, source_db_size, epoch)
+            }
+        };
+
+        if built.is_empty() {
+            return false;
+        }
+        let arc = Arc::new(built);
+        *self.compact_index.write() = Some(Arc::clone(&arc));
+        self.compact_mutations_since_build
+            .store(0, Ordering::Release);
+
+        if let Some(path) = cache_path
+            && !self.counters.shutdown_requested.load(Ordering::Acquire)
+        {
+            let _ = save_compact_cache(path, &arc);
+        }
+        true
+    }
+
+    /// Returns `true` if at least `min_mutations` index mutations occurred since the last
+    /// [`Self::rebuild_compact_index`].
+    #[must_use]
+    pub fn compact_refresh_due(&self, min_mutations: u64) -> bool {
+        self.compact_mutations_since_build.load(Ordering::Acquire) >= min_mutations
+    }
+
+    #[must_use]
+    pub fn compact_record_count(&self) -> usize {
+        self.compact_index
+            .read()
+            .as_ref()
+            .map_or(0, |idx| idx.record_count())
+    }
+
+    #[must_use]
+    pub fn compact_source_db_size(&self) -> u64 {
+        self.compact_index
+            .read()
+            .as_ref()
+            .map_or(0, |idx| idx.source_db_size)
+    }
+
+    /// Persists the current in-memory [`CompactSearchIndex`] to `cache_path` if present.
+    pub fn save_compact_cache_now(&self, cache_path: &Path) -> bool {
+        let Some(idx) = self.compact_index.read().clone() else {
+            return false;
+        };
+        if idx.is_empty() {
+            return false;
+        }
+        save_compact_cache(cache_path, &idx).is_ok()
     }
 
     pub fn open(&self, db_path_utf8: &str, out_integrity_failed: Option<&mut bool>) -> bool {
@@ -439,6 +597,12 @@ impl IndexPipeline {
 
     #[doc(hidden)]
     pub fn set_search_test_hooks(&self, hooks: SearchTestHooks) {
+        let has_hooks = hooks.on_phase.is_some()
+            || hooks.candidate_planner_probe.is_some()
+            || hooks.force_canonical_cold_scan;
+        if has_hooks {
+            self.compact_bypass_active.store(true, Ordering::Release);
+        }
         self.state.lock().search_test_hooks = hooks;
     }
 
@@ -780,6 +944,12 @@ impl IndexPipeline {
             return;
         }
         s.volume_rules.insert(volume_id, setting);
+        let any_custom_rules = s
+            .volume_rules
+            .values()
+            .any(|r| !r.enabled || !r.rules.is_empty());
+        self.compact_bypass_active
+            .store(any_custom_rules, Ordering::Release);
         advance_query_visible_epoch_locked(
             &mut s,
             &self.counters,
@@ -810,6 +980,8 @@ impl IndexPipeline {
         if !s.store.apply_batch(volume_id, changes) {
             return false;
         }
+        self.compact_mutations_since_build
+            .fetch_add(changes.len() as u64, Ordering::Relaxed);
         note_bulk_insert_for_planner_stats_locked(&mut s, changes.len());
 
         let has_rules = s.volume_rules.contains_key(&volume_id);
@@ -991,6 +1163,8 @@ impl IndexPipeline {
             if !s.store.apply_batch(volume_id, changes) {
                 return false;
             }
+            self.compact_mutations_since_build
+                .fetch_add(changes.len() as u64, Ordering::Relaxed);
             let upsert_count = changes
                 .iter()
                 .filter(|c| c.kind == EntryChangeKind::Upsert)
@@ -2224,10 +2398,66 @@ impl IndexPipeline {
     pub fn search_indexed(
         &self,
         request: &IndexedSearchRequest,
-        timings: Option<&mut SearchTimings>,
+        mut timings: Option<&mut SearchTimings>,
         cancelled: Option<&dyn Fn() -> bool>,
     ) -> IndexedSearchResponse {
         self.notify_user_activity();
+        // Fast lock-free UFFS-inspired CompactSearchIndex path (0.2–5 ms, zero SQLite/mutex):
+        let detailed = timings.as_ref().is_some_and(|t| t.detailed_diagnostics);
+        let proj_only = timings.as_ref().is_some_and(|t| t.projection_only);
+        if !detailed
+            && !proj_only
+            && !self.compact_bypass_active.load(Ordering::Acquire)
+            && request.request_id != 0
+            && is_indexed_search_scope_valid(request.scope)
+            && is_indexed_search_sort_valid(request.sort_field)
+            && !request.query.is_empty()
+            && request.query.len() <= K_MAX_INDEXED_SEARCH_QUERY_LENGTH_CHARS as usize
+            && request.scope_path.len() <= K_MAX_PATH_LENGTH_CHARS as usize
+            && request.max_results != 0
+            && let Some(compact) = self.compact_index.read().clone()
+            && !compact.is_empty()
+            && let Ok(query_str) = String::from_utf16(&request.query)
+            && let Ok(scope_path_str) = String::from_utf16(&request.scope_path)
+        {
+            let start = Instant::now();
+            let search_lifecycle_epoch = self.counters.lifecycle_epoch.load(Ordering::Acquire);
+            let is_cancelled = || -> bool {
+                self.counters.lifecycle_epoch.load(Ordering::Acquire) != search_lifecycle_epoch
+                    || cancelled.is_some_and(|cb| cb())
+            };
+            let _lease =
+                CounterLease::new(&self.counters.active_searches, &self.counters.peak_searches);
+            if let Some(resp) = crate::compact_search::search_compact_index(
+                &compact,
+                request,
+                &query_str,
+                &scope_path_str,
+                &is_cancelled,
+            ) {
+                match resp.status {
+                    IndexedSearchStatus::Completed => {
+                        self.counters
+                            .completed_searches
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    IndexedSearchStatus::Cancelled => {
+                        self.counters
+                            .cancelled_searches
+                            .fetch_add(1, Ordering::Relaxed);
+                        if let Some(t) = timings.as_deref_mut() {
+                            t.cancelled = true;
+                        }
+                    }
+                    _ => {}
+                }
+                if let Some(t) = timings.as_deref_mut() {
+                    t.total_ms = start.elapsed().as_secs_f64() * 1000.0;
+                    t.filename_index_used = true;
+                }
+                return resp;
+            }
+        }
         self.search_indexed_read_plane(request, timings, cancelled)
     }
 

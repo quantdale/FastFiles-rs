@@ -1242,7 +1242,7 @@ impl StorageAnalysisView {
             renderer,
             HitKind::ScanOrCancel,
             self.scan_button_rect,
-            if self.scanning { "Cancel" } else { "Scan" },
+            if self.scanning { "Cancel" } else { "Analyze" },
             self.scanning,
             false,
         );
@@ -1632,6 +1632,29 @@ impl StorageAnalysisView {
             {
                 draw_text_centered(ctx, &cap_fmt, &tab_names[i], to_d2d_rect(sr), &tb);
             }
+        }
+
+        if self.leaderboard_rows.is_empty() {
+            let msg = if self.scanning {
+                "Scanning storage\u{2026}"
+            } else if self.tree.is_none() {
+                "Select a drive above and click Analyze to inspect storage usage."
+            } else {
+                "No items in this view."
+            };
+            let empty_r = RectF::new(
+                self.content_left,
+                self.leaderboard_rows_top_y + 12.0 - scroll_y,
+                self.content_right,
+                self.leaderboard_rows_top_y + 64.0 - scroll_y,
+            );
+            if let Some(tb) = renderer
+                .solid_brush(to_d2d_color(theme.text_secondary))
+                .and_then(|b| b.cast::<ID2D1Brush>().ok())
+            {
+                draw_text_centered(ctx, &body_fmt, msg, to_d2d_rect(empty_r), &tb);
+            }
+            return;
         }
 
         for (idx, row) in self.leaderboard_rows.iter().enumerate() {

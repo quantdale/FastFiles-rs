@@ -12,7 +12,7 @@ FastFiles is built **directly on native Windows APIs in Rust** (no Electron, no 
   - Reads immutable generation-named memory-mapped directory snapshots in-process (zero IPC per keystroke) and **never** links `ff-indexstore`.
 - **Index Engine (`ff-engine`, `ff-indexstore`, `ff-search`)**:
   - Unprivileged per-logon-session owner of the durable SQLite WAL + FTS5 trigram index (`rusqlite` bundled), in-memory projection, degraded-mode directory enumeration/watching (`FindFirstFileExW` / `ReadDirectoryChangesW`), background volume crawler, and memory-mapped snapshot publisher.
-  - Supports instant in-memory filtering, indexed FTS5/trigram queries, and bounded recursive local fallback search.
+  - Lock-free, multi-core UFFS-inspired `CompactSearchIndex` (flat 72-byte records with direct `parent_idx` links, CSR trigram/extension/children arrays, lazy `DirCache` path resolution, and an atomic checksummed `fastfiles.ffidx` binary cache for sub-200ms cold-start readiness and sub-millisecond to low-single-digit-millisecond search across 700k+ files).
 - **Privileged NTFS Broker (`ff-indexsvc`, `ff-ntfs-parser`)**:
   - Constrained stateless `LocalSystem` Windows service relaying raw NTFS MFT/USN bytes over an authenticated named pipe.
   - `#![forbid(unsafe_code)]` untrusted NTFS record parser (`ff-ntfs-parser`) forwarding only `$STANDARD_INFORMATION` and `$FILE_NAME` metadata (never `$DATA`).

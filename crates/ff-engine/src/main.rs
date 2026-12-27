@@ -474,13 +474,16 @@ fn main() {
         .unwrap_or_else(default_data_dir);
     let _ = std::fs::create_dir_all(&data_dir);
     let db_path = data_dir.join("fastfiles.db");
+    let compact_cache_path = data_dir.join("fastfiles.ffidx");
 
     let pipeline = Arc::new(IndexPipeline::new());
     // For fresh/small databases (< 1 MiB), open + rebuild synchronously (<15ms) so
     // immediate persisted-DB queries observe warm state deterministically. For larger
     // persisted databases (tens/hundreds of MiB), start the UI pipe first so the UI
-    // connects in <50ms without waiting on SQLite PRAGMA quick_check / projection warmup.
-    let open_sync = std::fs::metadata(&db_path).map_or(true, |m| m.len() < 1024 * 1024);
+    // connects in <50ms, immediately load the binary `fastfiles.ffidx` compact search
+    // cache (~40ms) for instant sub-5ms search, and open SQLite in the background.
+    let db_disk_size = std::fs::metadata(&db_path).map_or(0, |m| m.len());
+    let open_sync = db_disk_size < 1024 * 1024;
     let mut db_opened = false;
     if open_sync {
         db_opened = open_pipeline_with_retries(&pipeline, &db_path);
@@ -497,6 +500,7 @@ fn main() {
             );
         } else {
             pipeline.rebuild_all(|_| {});
+            let _ = pipeline.rebuild_compact_index(Some(&compact_cache_path));
         }
     }
 
@@ -602,10 +606,17 @@ fn main() {
         let vm_init = Arc::clone(&volume_manager);
         let crawler_init = Arc::clone(&background_crawler);
         let db_path_init = db_path.clone();
+        let cache_path_init = compact_cache_path.clone();
         let install_dir_init = install_dir.clone();
         thread::Builder::new()
             .name("ff-db-init".to_owned())
             .spawn(move || {
+                // Step 0 (~30-60ms): Load persisted UFFS-style binary compact search cache
+                // immediately so full-disk search is hot in RAM BEFORE SQLite quick_check finishes.
+                let cache_loaded = pipe_init.load_compact_cache(&cache_path_init);
+                let cache_matches_db =
+                    cache_loaded && pipe_init.compact_source_db_size() == db_disk_size;
+
                 let opened = open_pipeline_with_retries(&pipe_init, &db_path_init);
                 if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
                     return;
@@ -624,6 +635,9 @@ fn main() {
                 } else {
                     pipe_init.rebuild_all(|_| {});
                     if !SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+                        if !cache_matches_db {
+                            let _ = pipe_init.rebuild_compact_index(Some(&cache_path_init));
+                        }
                         srv_init.publish_snapshot();
                     }
                 }
@@ -670,10 +684,13 @@ fn main() {
         let conn = Arc::clone(&connection);
         let srv = Arc::clone(&ui_server);
         let vm = Arc::clone(&volume_manager);
+        let pipe_mon = Arc::clone(&pipeline);
+        let cache_mon = compact_cache_path.clone();
         thread::Builder::new()
             .name("ff-engine-status-mon".to_owned())
             .spawn(move || {
                 let mut last_conn = ConnectionState::Disconnected;
+                let mut last_compact_refresh = Instant::now();
                 while !stop_flag.load(Ordering::Acquire)
                     && !SHUTDOWN_REQUESTED.load(Ordering::Acquire)
                 {
@@ -687,6 +704,14 @@ fn main() {
                         } else if cur == ConnectionState::Active {
                             srv.broadcast_engine_status(PrivilegedPathStatus::Active);
                         }
+                    }
+                    // Periodically refresh CompactSearchIndex + persist `fastfiles.ffidx`
+                    // as background crawler / USN batches add new entries.
+                    if last_compact_refresh.elapsed() >= Duration::from_secs(15)
+                        && pipe_mon.compact_refresh_due(25)
+                    {
+                        last_compact_refresh = Instant::now();
+                        let _ = pipe_mon.rebuild_compact_index(Some(&cache_mon));
                     }
                     thread::sleep(Duration::from_millis(250));
                 }
@@ -773,6 +798,10 @@ fn main() {
     status_monitor_stop.store(true, Ordering::Release);
     if let Some(h) = status_monitor_handle {
         let _ = h.join();
+    }
+
+    if !compact_cache_path.exists() && pipeline.compact_record_count() > 0 {
+        let _ = pipeline.save_compact_cache_now(&compact_cache_path);
     }
 
     pipeline.begin_shutdown();

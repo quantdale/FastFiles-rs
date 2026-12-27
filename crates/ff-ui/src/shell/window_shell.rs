@@ -274,6 +274,8 @@ enum ShellAction {
 }
 
 struct StorageScanUpdate {
+    scan_id: u64,
+    scope_key: String,
     scanning: bool,
     files: u64,
     folders: u64,
@@ -294,6 +296,7 @@ struct PaneViewState {
     file_list: FileListView,
     search_state: ExplorerSearchState,
     last_search_request_id: u64,
+    search_started_at: Instant,
     current_loaded_path: String,
     is_partial_fallback: bool,
 }
@@ -364,6 +367,7 @@ impl PaneViewState {
             file_list,
             search_state: ExplorerSearchState::default(),
             last_search_request_id: 0,
+            search_started_at: Instant::now(),
             current_loaded_path: String::new(),
             is_partial_fallback: false,
         }
@@ -415,6 +419,10 @@ pub struct WindowShell {
     disk_map: DiskMapView,
     storage_analysis: StorageAnalysisView,
     scanner: ParallelStorageScanner,
+    storage_tree_cache: std::collections::HashMap<String, Arc<StorageTree>>,
+    active_storage_scan_scope: Option<String>,
+    active_storage_scan_id: u64,
+    displayed_storage_scope: String,
     archive_worker: ArchiveWorker,
     file_ops: Arc<FileOperations>,
     preview_host: Arc<dyn PreviewHost>,
@@ -551,6 +559,10 @@ impl WindowShell {
             disk_map: DiskMapView::new(),
             storage_analysis: StorageAnalysisView::new(),
             scanner: ParallelStorageScanner::new(),
+            storage_tree_cache: std::collections::HashMap::new(),
+            active_storage_scan_scope: None,
+            active_storage_scan_id: 0,
+            displayed_storage_scope: String::new(),
             archive_worker: ArchiveWorker::new(),
             file_ops,
             preview_host,
@@ -1646,6 +1658,8 @@ impl WindowShell {
             ShellAction::StartStorageScan(scope) => self.start_storage_scan(&scope),
             ShellAction::CancelStorageScan => {
                 self.scanner.cancel();
+                self.active_storage_scan_id = self.active_storage_scan_id.wrapping_add(1);
+                self.active_storage_scan_scope = None;
                 self.disk_map.set_scan_progress(false, 0, 0, 0);
                 self.storage_analysis.set_scan_progress(false, 0, 0, 0);
                 self.request_repaint();
@@ -1867,33 +1881,14 @@ impl WindowShell {
         }
     }
 
-    fn open_disk_map(&mut self, scope: &str, ext_id: u16) {
-        self.clear_active_search();
+    fn sync_storage_views_for_scope(&mut self, scope: &str) {
         let target = if scope.is_empty() {
             default_system_drive_root()
         } else {
             normalize_folder_path(scope)
         };
-        self.workspace
-            .navigate_path(format!("{K_SPECIAL_DISK_MAP_PREFIX}{target}"));
-        self.disk_map.set_scope_path(&target);
-        if ext_id != 0 {
-            self.disk_map.set_highlight_extension(ext_id);
-        }
-        self.sync_ui_to_active_context(true);
-        self.start_storage_scan(&target);
-    }
+        let scope_key = target.to_lowercase();
 
-    fn open_storage_analysis(&mut self, scope: &str) {
-        self.clear_active_search();
-        let target = if scope.is_empty() {
-            default_system_drive_root()
-        } else {
-            normalize_folder_path(scope)
-        };
-        self.workspace
-            .navigate_path(format!("{K_SPECIAL_STORAGE_ANALYSIS_PREFIX}{target}"));
-        self.storage_analysis.set_scope_path(&target);
         let bridge_drives: Vec<BridgeDriveMetadata> = self
             .drives
             .iter()
@@ -1912,8 +1907,79 @@ impl WindowShell {
             })
             .collect();
         self.storage_analysis.set_drives(bridge_drives);
+
+        let scope_changed = self.displayed_storage_scope != scope_key;
+        self.displayed_storage_scope = scope_key.clone();
+        self.disk_map.set_scope_path(&target);
+        self.storage_analysis.set_scope_path(&target);
+
+        let is_actively_scanning_this_scope = self
+            .active_storage_scan_scope
+            .as_deref()
+            .is_some_and(|s| s == scope_key);
+
+        if let Some(cached) = self.storage_tree_cache.get(&scope_key).cloned() {
+            let needs_apply = scope_changed || self.disk_map.tree().is_none();
+            if needs_apply {
+                self.disk_map.set_tree(Some(Arc::clone(&cached)));
+                self.storage_analysis.set_tree(Some(cached));
+            }
+            if !is_actively_scanning_this_scope {
+                self.disk_map.set_scan_progress(false, 0, 0, 0);
+                self.storage_analysis.set_scan_progress(false, 0, 0, 0);
+            }
+        } else if !is_actively_scanning_this_scope && scope_changed {
+            self.disk_map.set_tree(None);
+            self.storage_analysis.set_tree(None);
+            self.disk_map.set_scan_progress(false, 0, 0, 0);
+            self.storage_analysis.set_scan_progress(false, 0, 0, 0);
+        }
+    }
+
+    fn open_disk_map(&mut self, scope: &str, ext_id: u16) {
+        self.clear_active_search();
+        let target = if scope.is_empty() {
+            if !self.displayed_storage_scope.is_empty() {
+                self.storage_analysis_scope_or_default()
+            } else {
+                default_system_drive_root()
+            }
+        } else {
+            normalize_folder_path(scope)
+        };
+        self.workspace
+            .navigate_path(format!("{K_SPECIAL_DISK_MAP_PREFIX}{target}"));
+        self.sync_storage_views_for_scope(&target);
+        if ext_id != 0 {
+            self.disk_map.set_highlight_extension(ext_id);
+        }
         self.sync_ui_to_active_context(true);
-        self.start_storage_scan(&target);
+    }
+
+    fn open_storage_analysis(&mut self, scope: &str) {
+        self.clear_active_search();
+        let target = if scope.is_empty() {
+            if !self.displayed_storage_scope.is_empty() {
+                self.storage_analysis_scope_or_default()
+            } else {
+                default_system_drive_root()
+            }
+        } else {
+            normalize_folder_path(scope)
+        };
+        self.workspace
+            .navigate_path(format!("{K_SPECIAL_STORAGE_ANALYSIS_PREFIX}{target}"));
+        self.sync_storage_views_for_scope(&target);
+        self.sync_ui_to_active_context(true);
+    }
+
+    fn storage_analysis_scope_or_default(&self) -> String {
+        let cur = self.storage_analysis.scope_path();
+        if cur.is_empty() {
+            default_system_drive_root()
+        } else {
+            cur.to_owned()
+        }
     }
 
     fn start_storage_scan(&mut self, scope: &str) {
@@ -1923,10 +1989,32 @@ impl WindowShell {
         } else {
             normalize_folder_path(scope)
         };
+        let scope_key = target.to_lowercase();
+        self.active_storage_scan_id = self.active_storage_scan_id.wrapping_add(1).max(1);
+        let scan_id = self.active_storage_scan_id;
+        self.active_storage_scan_scope = Some(scope_key.clone());
+        self.displayed_storage_scope = scope_key.clone();
+
         self.disk_map.set_scope_path(&target);
         self.storage_analysis.set_scope_path(&target);
+        self.disk_map.set_tree(None);
+        self.storage_analysis.set_tree(None);
         self.disk_map.set_scan_progress(true, 0, 0, 0);
         self.storage_analysis.set_scan_progress(true, 0, 0, 0);
+
+        let loc = location_of(self.workspace.active_context());
+        let vk = location_to_view_kind(&loc);
+        if vk == ExplorerViewKind::DiskMap || vk == ExplorerViewKind::StorageAnalysis {
+            let prefix = if vk == ExplorerViewKind::DiskMap {
+                K_SPECIAL_DISK_MAP_PREFIX
+            } else {
+                K_SPECIAL_STORAGE_ANALYSIS_PREFIX
+            };
+            let desired = format!("{prefix}{target}");
+            if !windows_path_equal(loc.path(), &desired) {
+                self.workspace.navigate_path(desired);
+            }
+        }
 
         let hwnd_val = self.hwnd.0 as usize;
         self.scanner.start_scan(
@@ -1934,6 +2022,8 @@ impl WindowShell {
             Some(Box::new(move |files, folders, bytes, tree| {
                 let done = tree.is_some();
                 let payload = Box::into_raw(Box::new(StorageScanUpdate {
+                    scan_id,
+                    scope_key: scope_key.clone(),
                     scanning: !done,
                     files,
                     folders,
@@ -1991,9 +2081,11 @@ impl WindowShell {
                 }
                 ExplorerViewKind::ThisPc => self.this_pc_view.refresh_drives(),
                 ExplorerViewKind::Gallery => self.gallery_view.start_refresh(),
-                ExplorerViewKind::DiskMap
-                | ExplorerViewKind::StorageAnalysis
-                | ExplorerViewKind::Search => {}
+                ExplorerViewKind::DiskMap | ExplorerViewKind::StorageAnalysis => {
+                    let target = display_path_for_location(&loc);
+                    self.sync_storage_views_for_scope(&target);
+                }
+                ExplorerViewKind::Search => {}
             }
         }
 
@@ -2171,15 +2263,35 @@ impl WindowShell {
 
         let mut effective_query = trimmed.clone();
         let ss = &self.panes[pane_idx].search_state;
-        for chip in [&ss.type_chip, &ss.date_chip, &ss.size_chip] {
-            if !chip.is_empty() {
-                effective_query.push(' ');
-                effective_query.push_str(chip);
-            }
+        if !ss.type_chip.is_empty() {
+            let filter_tok = match ss.type_chip.as_str() {
+                "folders" => "is:folder",
+                "images" => "kind:image",
+                "videos" => "kind:video",
+                "docs" => "kind:document",
+                "code" => "kind:code",
+                "archives" => "kind:archive",
+                other => other,
+            };
+            effective_query.push(' ');
+            effective_query.push_str(filter_tok);
+        }
+        if !ss.size_chip.is_empty() {
+            effective_query.push_str(" size:");
+            effective_query.push_str(&ss.size_chip);
+        }
+        if !ss.date_chip.is_empty() {
+            effective_query.push_str(" modified:");
+            effective_query.push_str(&ss.date_chip);
         }
 
-        // Cancel any prior local recursive fallback search.
+        // Cancel any prior local recursive fallback search or in-flight engine search.
         self.local_search_gen.fetch_add(1, Ordering::AcqRel);
+        let prev_req = self.panes[pane_idx].last_search_request_id;
+        if prev_req != 0 {
+            self.engine.cancel_indexed_search(prev_req);
+        }
+        self.panes[pane_idx].search_started_at = Instant::now();
 
         // 0ms instant in-memory filter of the current folder (character-1 responsiveness).
         if in_folder && !everywhere {
@@ -4471,7 +4583,17 @@ impl WindowShell {
         let roots: Vec<String> = self.drives.iter().map(|d| d.root_path.clone()).collect();
         self.show_simple_menu(pt, &borrowed, |shell, id| {
             if let Some(root) = roots.get((id as usize).saturating_sub(1)) {
-                shell.start_storage_scan(root);
+                let loc = location_of(shell.workspace.active_context());
+                let vk = location_to_view_kind(&loc);
+                let prefix = if vk == ExplorerViewKind::DiskMap {
+                    K_SPECIAL_DISK_MAP_PREFIX
+                } else {
+                    K_SPECIAL_STORAGE_ANALYSIS_PREFIX
+                };
+                let norm = normalize_folder_path(root);
+                shell.workspace.navigate_path(format!("{prefix}{norm}"));
+                shell.sync_storage_views_for_scope(&norm);
+                shell.sync_ui_to_active_context(false);
             }
         });
     }
@@ -5345,11 +5467,13 @@ impl WindowShell {
                     if resp.request_id == self.panes[idx].last_search_request_id
                         && self.panes[idx].search_state.active
                     {
+                        let everywhere = self.panes[idx].search_state.scope_everywhere;
                         let needs_local_fallback = resp.status == IndexedSearchStatus::Unavailable
-                            || (resp.candidates.is_empty() && !self.engine_has_coverage);
+                            || (resp.candidates.is_empty()
+                                && !everywhere
+                                && !self.engine_has_coverage);
                         if needs_local_fallback {
                             let loc = location_of(self.workspace.active_context());
-                            let everywhere = self.panes[idx].search_state.scope_everywhere;
                             let scope_path = if everywhere
                                 || location_to_view_kind(&loc) != ExplorerViewKind::Folder
                             {
@@ -5359,11 +5483,26 @@ impl WindowShell {
                             };
                             let mut effective_query = self.panes[idx].search_state.query.clone();
                             let ss = &self.panes[idx].search_state;
-                            for chip in [&ss.type_chip, &ss.date_chip, &ss.size_chip] {
-                                if !chip.is_empty() {
-                                    effective_query.push(' ');
-                                    effective_query.push_str(chip);
-                                }
+                            if !ss.type_chip.is_empty() {
+                                let filter_tok = match ss.type_chip.as_str() {
+                                    "folders" => "is:folder",
+                                    "images" => "kind:image",
+                                    "videos" => "kind:video",
+                                    "docs" => "kind:document",
+                                    "code" => "kind:code",
+                                    "archives" => "kind:archive",
+                                    other => other,
+                                };
+                                effective_query.push(' ');
+                                effective_query.push_str(filter_tok);
+                            }
+                            if !ss.size_chip.is_empty() {
+                                effective_query.push_str(" size:");
+                                effective_query.push_str(&ss.size_chip);
+                            }
+                            if !ss.date_chip.is_empty() {
+                                effective_query.push_str(" modified:");
+                                effective_query.push_str(&ss.date_chip);
                             }
                             self.spawn_local_fallback_search(
                                 idx,
@@ -5420,6 +5559,8 @@ impl WindowShell {
                         self.panes[idx].file_list.set_loading(false);
                         self.panes[idx].search_state.result_count = items.len();
                         self.panes[idx].search_state.truncated = resp.truncated;
+                        self.panes[idx].search_state.elapsed_ms =
+                            self.panes[idx].search_started_at.elapsed().as_secs_f64() * 1000.0;
                         self.panes[idx].is_partial_fallback = !persistent || resp.truncated;
                         self.panes[idx].file_list.set_items(items, false);
                         self.refresh_uia_tree();
@@ -5534,23 +5675,48 @@ impl WindowShell {
                 if lparam.0 != 0 {
                     // SAFETY: Reclaiming boxed `StorageScanUpdate`.
                     let update = unsafe { Box::from_raw(lparam.0 as *mut StorageScanUpdate) };
-                    self.disk_map.set_scan_progress(
-                        update.scanning,
-                        update.files,
-                        update.folders,
-                        update.bytes,
-                    );
-                    self.storage_analysis.set_scan_progress(
-                        update.scanning,
-                        update.files,
-                        update.folders,
-                        update.bytes,
-                    );
-                    if let Some(tree) = update.tree {
-                        self.disk_map.set_tree(Some(Arc::clone(&tree)));
-                        self.storage_analysis.set_tree(Some(tree));
+                    if update.scan_id == self.active_storage_scan_id {
+                        let scope_matches = self.displayed_storage_scope == update.scope_key;
+                        if let Some(tree) = update.tree {
+                            self.storage_tree_cache
+                                .insert(update.scope_key.clone(), Arc::clone(&tree));
+                            if self.active_storage_scan_scope.as_deref()
+                                == Some(update.scope_key.as_str())
+                            {
+                                self.active_storage_scan_scope = None;
+                            }
+                            if scope_matches {
+                                self.disk_map.set_scan_progress(
+                                    false,
+                                    update.files,
+                                    update.folders,
+                                    update.bytes,
+                                );
+                                self.storage_analysis.set_scan_progress(
+                                    false,
+                                    update.files,
+                                    update.folders,
+                                    update.bytes,
+                                );
+                                self.disk_map.set_tree(Some(Arc::clone(&tree)));
+                                self.storage_analysis.set_tree(Some(tree));
+                            }
+                        } else if scope_matches {
+                            self.disk_map.set_scan_progress(
+                                update.scanning,
+                                update.files,
+                                update.folders,
+                                update.bytes,
+                            );
+                            self.storage_analysis.set_scan_progress(
+                                update.scanning,
+                                update.files,
+                                update.folders,
+                                update.bytes,
+                            );
+                        }
+                        self.request_repaint();
                     }
-                    self.request_repaint();
                 }
                 LRESULT(0)
             }
